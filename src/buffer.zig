@@ -734,8 +734,12 @@ pub const Buffer = struct {
     }
 
     pub fn setMonospaceWidth(self: *Buffer, monospace_width: ?f32) void {
-        if (monospace_width != self.monospace_width) {
-            self.monospace_width = monospace_width;
+        const sanitized: ?f32 = if (monospace_width) |w|
+            if (std.math.isFinite(w) and w > 0) w else null
+        else
+            null;
+        if (sanitized != self.monospace_width) {
+            self.monospace_width = sanitized;
             self.dirty.relayout = true;
             self.redraw = true;
         }
@@ -808,8 +812,13 @@ pub const Buffer = struct {
     }
 
     pub fn setScroll(self: *Buffer, scroll: Scroll) void {
-        if (!std.meta.eql(scroll, self.scroll)) {
-            self.scroll = scroll;
+        const sanitized = Scroll{
+            .line = scroll.line,
+            .vertical = if (std.math.isFinite(scroll.vertical)) scroll.vertical else 0.0,
+            .horizontal = if (std.math.isFinite(scroll.horizontal)) scroll.horizontal else 0.0,
+        };
+        if (!std.meta.eql(sanitized, self.scroll)) {
+            self.scroll = sanitized;
             self.dirty.scroll = true;
             self.redraw = true;
         }
@@ -828,8 +837,10 @@ pub const Buffer = struct {
             const line_text = text[item.start..item.end];
             if (line_count < self.lines.items.len) {
                 var reused_text = self.lines.items[line_count].reclaimText();
+                errdefer reused_text.deinit(self.allocator);
                 try reused_text.appendSlice(self.allocator, line_text);
                 var reused_attrs = self.lines.items[line_count].reclaimAttrs();
+                errdefer reused_attrs.deinit();
                 try reused_attrs.reset(defaults);
                 self.lines.items[line_count].resetNewOwned(
                     reused_text,
@@ -854,8 +865,10 @@ pub const Buffer = struct {
             LineEnding.default;
         if (last_ending != .none) {
             if (line_count < self.lines.items.len) {
-                const reused_text = self.lines.items[line_count].reclaimText();
+                var reused_text = self.lines.items[line_count].reclaimText();
+                errdefer reused_text.deinit(self.allocator);
                 var reused_attrs = self.lines.items[line_count].reclaimAttrs();
+                errdefer reused_attrs.deinit();
                 try reused_attrs.reset(defaults);
                 self.lines.items[line_count].resetNewOwned(
                     reused_text,
@@ -948,9 +961,10 @@ pub const Buffer = struct {
         errdefer work_text.deinit(self.allocator);
         errdefer work_attrs.deinit();
         if (self.lines.items.len > 0) {
-            work_text = self.lines.items[0].reclaimText();
             var ra = self.lines.items[0].reclaimAttrs();
+            errdefer ra.deinit();
             try ra.reset(defaults);
+            work_text = self.lines.items[0].reclaimText();
             work_attrs.deinit();
             work_attrs = ra;
         }
@@ -965,34 +979,40 @@ pub const Buffer = struct {
                 line_count_: *usize,
                 wt: *std.ArrayList(u8),
                 wa: *AttrsList,
+                need_next: bool,
             ) Error!void {
                 if (buf.lines.items.len == line_count_.*) {
                     try buf.lines.append(buf.allocator, BufferLine.empty(buf.allocator));
                 }
+                const next_idx = line_count_.* + 1;
+                var next_text: std.ArrayList(u8) = .empty;
+                errdefer next_text.deinit(buf.allocator);
+                var next_attrs: AttrsList = if (need_next and next_idx < buf.lines.items.len) blk: {
+                    var ra = buf.lines.items[next_idx].reclaimAttrs();
+                    errdefer ra.deinit();
+                    try ra.reset(defaults_);
+                    next_text = buf.lines.items[next_idx].reclaimText();
+                    break :blk ra;
+                } else try AttrsList.init(buf.allocator, defaults_);
+                errdefer next_attrs.deinit();
+
                 const owned_text = wt.*;
-                wt.* = .empty;
                 const owned_attrs = wa.*;
-                wa.* = try AttrsList.init(buf.allocator, defaults_);
+                wt.* = next_text;
+                wa.* = next_attrs;
                 buf.lines.items[line_count_.*].resetNewOwned(
                     owned_text,
                     .lf,
                     owned_attrs,
                     shaping_,
                 );
-                line_count_.* += 1;
-                if (line_count_.* < buf.lines.items.len) {
-                    wt.* = buf.lines.items[line_count_.*].reclaimText();
-                    var ra = buf.lines.items[line_count_.*].reclaimAttrs();
-                    try ra.reset(defaults_);
-                    wa.deinit();
-                    wa.* = ra;
-                }
+                line_count_.* = next_idx;
             }
         }.run;
 
         if (para.items.len == 0 or spans.len == 0) {
             // Empty input: exactly one empty line with default attrs_mod.
-            try finishLine(self, shaping, defaults, &line_count, &work_text, &work_attrs);
+            try finishLine(self, shaping, defaults, &line_count, &work_text, &work_attrs, false);
         } else {
             while (true) {
                 if (line_idx >= para.items.len or span_idx >= spans.len) break;
@@ -1018,10 +1038,9 @@ pub const Buffer = struct {
                 } else {
                     line_idx += 1;
                     if (line_idx < para.items.len) {
-                        try finishLine(self, shaping, defaults, &line_count, &work_text, &work_attrs);
-                        try work_attrs.reset(defaults);
+                        try finishLine(self, shaping, defaults, &line_count, &work_text, &work_attrs, true);
                     } else {
-                        try finishLine(self, shaping, defaults, &line_count, &work_text, &work_attrs);
+                        try finishLine(self, shaping, defaults, &line_count, &work_text, &work_attrs, false);
                         break;
                     }
                 }
@@ -1106,9 +1125,11 @@ pub const Buffer = struct {
             const line_height = run.line_height;
 
             if (first_run and y < line_top) {
-                first_run = false;
                 new_cursor_opt = Cursor.new(run.line_i, 0);
-            } else if (y >= line_top and y < line_top + line_height) {
+                break;
+            }
+            first_run = false;
+            if (y >= line_top and y < line_top + line_height) {
                 var new_glyph = run.glyphs.len;
                 var new_char: usize = 0;
                 var new_affinity: Affinity = .after;
@@ -1116,7 +1137,7 @@ pub const Buffer = struct {
                 for (run.glyphs, 0..) |*glyph, glyph_i| {
                     if (first_glyph) {
                         first_glyph = false;
-                        if ((run.rtl and x > glyph.x) or (!run.rtl and x < 0)) {
+                        if ((run.rtl and x > glyph.x) or (!run.rtl and x < glyph.x)) {
                             new_glyph = 0;
                             new_char = 0;
                         }
@@ -1338,7 +1359,8 @@ pub const Buffer = struct {
                 }
             },
             .vertical => |px| {
-                const count = @divTrunc(px, floatToI32Saturating(self.metrics.line_height));
+                const line_step = @max(floatToI32Saturating(self.metrics.line_height), 1);
+                const count = @divTrunc(px, line_step);
                 if (count < 0) {
                     var k: i32 = 0;
                     while (k > count) : (k -= 1) {

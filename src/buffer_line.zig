@@ -336,10 +336,13 @@ pub const BufferLine = struct {
         defaults: *const Attrs,
         shaping: Shaping,
     ) Error!void {
-        self.text.clearRetainingCapacity();
-        try self.text.appendSlice(self.allocator, text_slice);
-        self.ending = ending;
+        // Complete all fallible allocations before mutating line state so an
+        // OOM never leaves stale caches paired with modified text/attrs.
+        try self.text.ensureTotalCapacity(self.allocator, text_slice.len);
         try self.attrs_list.reset(defaults);
+        self.text.clearRetainingCapacity();
+        self.text.appendSliceAssumeCapacity(text_slice);
+        self.ending = ending;
         self.alignment = null;
         self.shape_cache.setUnused();
         self.layout_cache.setUnused();
@@ -384,11 +387,12 @@ pub const BufferLine = struct {
             ending != self.ending or
             !self.attrs_list.eql(attrs_list))
         {
-            // Stage the replacement attributes before any destructive step, so
-            // an allocation failure leaves the line exactly as it was (text,
-            // ending and a still-valid shape cache all untouched).
+            // Stage the replacement attributes and ensure text capacity before
+            // any destructive step, so an allocation failure leaves the line
+            // completely untouched.
             var staged = try stageAttrsList(self.allocator, attrs_list);
             errdefer staged.deinit();
+            try self.text.ensureTotalCapacity(self.allocator, text_slice.len);
 
             self.reset();
             self.attrs_list.deinit();
@@ -509,34 +513,23 @@ pub const BufferLine = struct {
         self.ending = other.ending;
     }
 
-    /// Split off a new line at a byte index, reusing the line's text buffer.
-    ///
-    /// `splitOff` copies the suffix into a fresh `ArrayList`, so its text side
-    /// cannot fail. This variant hands over the line's own buffer with its
-    /// length truncated to `index`: no text is copied. The attrs side is the
-    /// same call as `splitOff` (`AttrsList.split_off` rebuilds the span list)
-    /// and can still return `error.OutOfMemory`; callers sequence it so that
-    /// happens before any destructive step.
-    ///
-    /// `BufferLine.init` performs the same in-place transfer when constructing
-    /// a line from borrowed bytes, so this keeps the two paths symmetric.
+    /// Split off a new line at a byte index. When `index == 0`, hands over
+    /// `self.text` directly to the returned suffix without copying; otherwise
+    /// delegates to `splitOff`. The ending moves to the returned suffix line
+    /// and `self` becomes `LineEnding.none`.
     pub fn splitOffInPlace(self: *BufferLine, index: usize) Error!BufferLine {
-        if (index > self.text.items.len or !isBoundary(self.text.items, index)) {
-            return error.InvalidByteIndex;
-        }
-        // Build the attribute half first: it is the only part that can fail, and
-        // a failure here must leave the line completely untouched (the text
-        // buffer has already been handed over by the time it would run).
-        const new_attrs = try self.attrs_list.split_off(index);
+        if (index != 0) return self.splitOff(index);
+        var new_attrs = try self.attrs_list.split_off(0);
         errdefer new_attrs.deinit();
-        var new_text = self.text;
-        new_text.items.len = index;
+        const new_text = self.text;
+        const ending = self.ending;
         self.text = .empty;
+        self.ending = .none;
         self.reset();
         return .{
             .allocator = self.allocator,
             .text = new_text,
-            .ending = self.ending,
+            .ending = ending,
             .attrs_list = new_attrs,
             .alignment = self.alignment,
             .shape_cache = .empty,

@@ -572,22 +572,92 @@ fn imageFromRendered(
         .height = rendered.height,
     };
     switch (rendered.pixel_mode) {
-        raster_ft.FT_PIXEL_MODE_GRAY, raster_ft.FT_PIXEL_MODE_MONO => {
+        raster_ft.FT_PIXEL_MODE_GRAY,
+        raster_ft.FT_PIXEL_MODE_MONO,
+        raster_ft.FT_PIXEL_MODE_GRAY2,
+        raster_ft.FT_PIXEL_MODE_GRAY4,
+        => {
             const data = try maskFromRendered(allocator, rendered);
             return .{ .placement = placement, .content = .mask, .data = data };
         },
         raster_ft.FT_PIXEL_MODE_BGRA => {
             const data = try rgbaFromRendered(allocator, rendered);
+            if (@abs(rendered.strike_scale - 1.0) > 0.01 and rendered.width > 0 and rendered.height > 0) {
+                defer allocator.free(data);
+                return try scaleColorImage(allocator, placement, data, rendered.strike_scale);
+            }
             return .{ .placement = placement, .content = .color, .data = data };
         },
         else => return null,
     }
 }
 
-/// Expand a Gray/Mono `Rendered` into a top-down `width * height` alpha mask.
+/// Bilinearly resize a straight-RGBA color bitmap strike (CBDT/sbix) to match
+/// the requested `font_size`, scaling placement offsets proportionally.
+fn scaleColorImage(
+    allocator: std.mem.Allocator,
+    src_p: Placement,
+    src: []const u8,
+    scale: f32,
+) !SwashImageOwned {
+    const sw: usize = src_p.width;
+    const sh: usize = src_p.height;
+    const dw_u32: u32 = @max(@as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(sw)) * scale))), 1);
+    const dh_u32: u32 = @max(@as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(sh)) * scale))), 1);
+    const dw: usize = dw_u32;
+    const dh: usize = dh_u32;
+    const dst_len = std.math.mul(usize, std.math.mul(usize, dw, dh) catch return error.OutOfMemory, 4) catch return error.OutOfMemory;
+    const dst = try allocator.alloc(u8, dst_len);
+
+    const x_ratio: f32 = @as(f32, @floatFromInt(sw)) / @as(f32, @floatFromInt(dw));
+    const y_ratio: f32 = @as(f32, @floatFromInt(sh)) / @as(f32, @floatFromInt(dh));
+    for (0..dh) |dy| {
+        const sy_f = (@as(f32, @floatFromInt(dy)) + 0.5) * y_ratio - 0.5;
+        const sy0: usize = if (sy_f <= 0) 0 else @min(@as(usize, @intFromFloat(@floor(sy_f))), sh - 1);
+        const sy1: usize = @min(sy0 + 1, sh - 1);
+        const fy: f32 = std.math.clamp(sy_f - @as(f32, @floatFromInt(sy0)), 0.0, 1.0);
+        for (0..dw) |dx| {
+            const sx_f = (@as(f32, @floatFromInt(dx)) + 0.5) * x_ratio - 0.5;
+            const sx0: usize = if (sx_f <= 0) 0 else @min(@as(usize, @intFromFloat(@floor(sx_f))), sw - 1);
+            const sx1: usize = @min(sx0 + 1, sw - 1);
+            const fx: f32 = std.math.clamp(sx_f - @as(f32, @floatFromInt(sx0)), 0.0, 1.0);
+
+            const w00 = (1.0 - fx) * (1.0 - fy);
+            const w10 = fx * (1.0 - fy);
+            const w01 = (1.0 - fx) * fy;
+            const w11 = fx * fy;
+            const p00 = (sy0 * sw + sx0) * 4;
+            const p10 = (sy0 * sw + sx1) * 4;
+            const p01 = (sy1 * sw + sx0) * 4;
+            const p11 = (sy1 * sw + sx1) * 4;
+            const out_i = (dy * dw + dx) * 4;
+            inline for (0..4) |ch| {
+                const v = @as(f32, @floatFromInt(src[p00 + ch])) * w00 +
+                    @as(f32, @floatFromInt(src[p10 + ch])) * w10 +
+                    @as(f32, @floatFromInt(src[p01 + ch])) * w01 +
+                    @as(f32, @floatFromInt(src[p11 + ch])) * w11;
+                dst[out_i + ch] = @intFromFloat(std.math.clamp(@round(v), 0.0, 255.0));
+            }
+        }
+    }
+    return .{
+        .placement = .{
+            .left = @intFromFloat(@round(@as(f32, @floatFromInt(src_p.left)) * scale)),
+            .top = @intFromFloat(@round(@as(f32, @floatFromInt(src_p.top)) * scale)),
+            .width = dw_u32,
+            .height = dh_u32,
+        },
+        .content = .color,
+        .data = dst,
+    };
+}
+
+/// Expand a Gray/Mono/Gray2/Gray4 `Rendered` into a top-down `width * height` alpha mask.
 fn maskFromRendered(allocator: std.mem.Allocator, rendered: raster_ft.Rendered) ![]u8 {
     if (rendered.pixel_mode != raster_ft.FT_PIXEL_MODE_GRAY and
-        rendered.pixel_mode != raster_ft.FT_PIXEL_MODE_MONO)
+        rendered.pixel_mode != raster_ft.FT_PIXEL_MODE_MONO and
+        rendered.pixel_mode != raster_ft.FT_PIXEL_MODE_GRAY2 and
+        rendered.pixel_mode != raster_ft.FT_PIXEL_MODE_GRAY4)
     {
         return error.UnsupportedPixelMode;
     }
@@ -618,6 +688,30 @@ fn maskFromRendered(allocator: std.mem.Allocator, rendered: raster_ft.Rendered) 
                     }
                     const bit = (row[byte_index] >> @intCast(7 - (x & 7))) & 1;
                     px.* = if (bit != 0) 0xFF else 0;
+                }
+            },
+            raster_ft.FT_PIXEL_MODE_GRAY2 => {
+                for (dst, 0..) |*px, x| {
+                    const byte_index = x >> 2;
+                    if (byte_index >= row.len) {
+                        px.* = 0;
+                        continue;
+                    }
+                    const shift: u3 = @intCast(6 - (x & 3) * 2);
+                    const val: u8 = (row[byte_index] >> shift) & 0x3;
+                    px.* = val * 85; // 0, 85, 170, 255
+                }
+            },
+            raster_ft.FT_PIXEL_MODE_GRAY4 => {
+                for (dst, 0..) |*px, x| {
+                    const byte_index = x >> 1;
+                    if (byte_index >= row.len) {
+                        px.* = 0;
+                        continue;
+                    }
+                    const shift: u3 = if ((x & 1) == 0) 4 else 0;
+                    const val: u8 = (row[byte_index] >> shift) & 0xF;
+                    px.* = val * 17; // 0..255
                 }
             },
             else => unreachable, // rejected above and by imageFromRendered

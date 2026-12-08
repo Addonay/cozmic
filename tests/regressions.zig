@@ -1299,3 +1299,145 @@ test "Buffer.measure reports the widest line and total height" {
     try std.testing.expect(size.width > 100);
     try std.testing.expectEqual(@as(f32, 90), size.height);
 }
+
+test "BufferLine.setText grows beyond initial capacity safely" {
+    var defaults = c.Attrs.init(a);
+    defer defaults.deinit();
+    var line = try c.BufferLine.init(a, "hi", .none, &defaults, .advanced);
+    defer line.deinit();
+    var attrs_list = try c.AttrsList.init(a, &defaults);
+    defer attrs_list.deinit();
+    const long_text = "a much longer string that exceeds initial 8-byte capacity many times over!";
+    try std.testing.expect(try line.setText(long_text, .lf, &attrs_list));
+    try std.testing.expectEqualStrings(long_text, line.textSlice());
+    try std.testing.expectEqual(c.LineEnding.lf, line.ending);
+}
+
+test "BufferLine.splitOffInPlace splits correctly at 0 and mid-line" {
+    var defaults = c.Attrs.init(a);
+    defer defaults.deinit();
+    {
+        var line = try c.BufferLine.init(a, "hello world", .lf, &defaults, .advanced);
+        defer line.deinit();
+        var suffix = try line.splitOffInPlace(0);
+        defer suffix.deinit();
+        try std.testing.expectEqualStrings("", line.textSlice());
+        try std.testing.expectEqual(c.LineEnding.none, line.ending);
+        try std.testing.expectEqualStrings("hello world", suffix.textSlice());
+        try std.testing.expectEqual(c.LineEnding.lf, suffix.ending);
+    }
+    {
+        var line = try c.BufferLine.init(a, "hello world", .cr_lf, &defaults, .advanced);
+        defer line.deinit();
+        var suffix = try line.splitOffInPlace(6);
+        defer suffix.deinit();
+        try std.testing.expectEqualStrings("hello ", line.textSlice());
+        try std.testing.expectEqual(c.LineEnding.none, line.ending);
+        try std.testing.expectEqualStrings("world", suffix.textSlice());
+        try std.testing.expectEqual(c.LineEnding.cr_lf, suffix.ending);
+    }
+}
+
+test "FontSystem.clearMatchesCache frees support_cache without leaking" {
+    var fs = try fonts.fontSystem(a);
+    defer fs.deinit();
+    const id = fs.fontIds()[0];
+    var support = c.font_system.CodepointSupport{ .supported = .empty, .not_supported = .empty };
+    try support.supported.append(a, 'A');
+    try support.not_supported.append(a, 0xFFFF);
+    try fs.support_cache.put(id, support);
+    // Clearing caches must release CodepointSupport lists (std.testing.allocator checks leaks).
+    fs.clearMatchesCache();
+    try std.testing.expectEqual(@as(usize, 0), fs.support_cache.count());
+}
+
+test "Buffer.hit snaps left margin of right-aligned and centered LTR text to index 0" {
+    var fs = try fonts.fontSystem(a);
+    defer fs.deinit();
+    var attrs = fonts.attrsWithFamily(a, "Inter");
+    defer attrs.deinit();
+
+    for ([_]c.Align{ .right, .center }) |al| {
+        var buf = try c.Buffer.initWithAllocator(a, c.Metrics.new(20, 24));
+        defer buf.deinit();
+        buf.setSize(400, 100);
+        try buf.setText("hello", &attrs, .advanced, al);
+        try buf.shapeUntilScroll(&fs, false);
+        const cur = buf.hit(2.0, 10.0) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 0), cur.line);
+        try std.testing.expectEqual(@as(usize, 0), cur.index);
+    }
+}
+
+test "Editor.insertAt past EOF leaves trailing line with LineEnding.none" {
+    var ed = try c.Editor.init(a);
+    defer ed.deinit();
+    _ = try ed.insertAt(c.Cursor.new(0, 0), "a", null);
+    _ = try ed.insertAt(c.Cursor.new(1, 0), "b", null);
+    var full = try ed.fullText();
+    defer full.deinit(a);
+    try std.testing.expectEqualStrings("a\nb", full.items);
+}
+
+test "Editor History tracks save points and modified state" {
+    var ed = try c.Editor.init(a);
+    defer ed.deinit();
+    var hist = c.edit.History.init(a);
+    defer hist.deinit();
+
+    try std.testing.expect(!hist.isModified());
+    ed.startChange();
+    _ = try ed.insertAt(c.Cursor.new(0, 0), "hello", null);
+    try hist.push(ed.finishChange().?);
+    try std.testing.expect(hist.isModified());
+
+    try std.testing.expect(try hist.undo(&ed));
+    try std.testing.expect(!hist.isModified());
+
+    try std.testing.expect(try hist.redo(&ed));
+    try std.testing.expect(hist.isModified());
+    hist.markSaved();
+    try std.testing.expect(!hist.isModified());
+
+    try std.testing.expect(try hist.undo(&ed));
+    try std.testing.expect(hist.isModified());
+    ed.startChange();
+    _ = try ed.insertAt(c.Cursor.new(0, 0), "branch", null);
+    try hist.push(ed.finishChange().?);
+    try std.testing.expect(hist.isModified());
+}
+
+test "Buffer.cursorMotion vertical does not trap when line_height < 1" {
+    var fs = try fonts.fontSystem(a);
+    defer fs.deinit();
+    var attrs = fonts.attrsWithFamily(a, "Inter");
+    defer attrs.deinit();
+    var buf = try c.Buffer.initWithAllocator(a, c.Metrics.new(0.5, 0.5));
+    defer buf.deinit();
+    try buf.setText("a\nb", &attrs, .advanced, null);
+    try buf.shapeUntilScroll(&fs, false);
+    const res = try buf.cursorMotion(&fs, c.Cursor.new(0, 0), null, .{ .vertical = 2 });
+    try std.testing.expect(res != null);
+}
+
+test "outlineCommands emits close commands for contours" {
+    var fs = try fonts.fontSystem(a);
+    defer fs.deinit();
+    var raster = try c.Raster.init(a);
+    defer raster.deinit();
+    try raster.addFromFontSystem(&fs, fs.fontIds());
+    var cache = c.SwashCache.init(a, null);
+    defer cache.deinit();
+    cache.setRaster(&raster);
+
+    const id = fs.fontIds()[0];
+    const gid = fs.shaper().?.mapGlyph(id, 'O');
+    try std.testing.expect(gid != 0);
+    const key = c.glyph_cache.CacheKey.new(id, gid, 20.0, .{ .x = 0, .y = 0 }, 400, .{}).key;
+    const cmds = (try cache.getOutline(key)) orelse return error.TestUnexpectedResult;
+    var closes: usize = 0;
+    for (cmds) |cmd| {
+        if (cmd == .close) closes += 1;
+    }
+    try std.testing.expect(closes >= 2);
+}

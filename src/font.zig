@@ -212,13 +212,27 @@ pub const Font = struct {
     }
 };
 
-/// Sniff core metrics from sfnt tables with bounds checks only.
-/// Never fails: returns defaults when tables are missing or truncated.
-pub fn sniffMetrics(blob: []const u8) struct { metrics: FontMetrics, source: Font.MetricsSource } {
+/// Sniff core metrics from sfnt tables (including TTC/OTC collections) with
+/// bounds checks only. Never fails: returns defaults when tables are missing
+/// or truncated.
+pub const SniffedMetrics = struct {
+    metrics: FontMetrics,
+    source: Font.MetricsSource,
+    has_underline: bool = false,
+    has_strikeout: bool = false,
+};
+
+pub fn sniffMetrics(blob: []const u8) SniffedMetrics {
+    return sniffMetricsIndex(blob, 0);
+}
+
+pub fn sniffMetricsIndex(blob: []const u8, face_index: u32) SniffedMetrics {
     var m = FontMetrics{};
     var found_any = false;
+    var has_underline = false;
+    var has_strikeout = false;
 
-    const dir = parseTableDirectory(blob) orelse return .{ .metrics = m, .source = .defaults };
+    const dir = parseTableDirectoryIndex(blob, face_index) orelse return .{ .metrics = m, .source = .defaults };
 
     if (findTable(blob, dir, "head")) |slice| {
         if (slice.len >= 20) {
@@ -240,7 +254,10 @@ pub fn sniffMetrics(blob: []const u8) struct { metrics: FontMetrics, source: Fon
         if (slice.len >= 12) {
             m.underline_offset = @floatFromInt(readI16BE(slice, 8));
             const thick = readI16BE(slice, 10);
-            if (thick != 0) m.underline_thickness = @floatFromInt(thick);
+            if (thick != 0) {
+                m.underline_thickness = @floatFromInt(thick);
+                has_underline = true;
+            }
             found_any = true;
         }
     }
@@ -248,10 +265,13 @@ pub fn sniffMetrics(blob: []const u8) struct { metrics: FontMetrics, source: Fon
         if (slice.len >= 30) {
             const size = readI16BE(slice, 26);
             const pos = readI16BE(slice, 28);
-            if (size != 0) m.strikeout_thickness = @floatFromInt(size);
-            // Rust/skrifa strikeout offset is measured from the baseline;
-            // OS/2 yStrikeoutPosition is likewise baseline-relative.
-            if (pos != 0) m.strikeout_offset = @floatFromInt(pos);
+            if (size != 0) {
+                m.strikeout_thickness = @floatFromInt(size);
+                m.strikeout_offset = @floatFromInt(pos);
+                has_strikeout = true;
+            } else if (pos != 0) {
+                m.strikeout_offset = @floatFromInt(pos);
+            }
             found_any = true;
         }
     }
@@ -264,7 +284,12 @@ pub fn sniffMetrics(blob: []const u8) struct { metrics: FontMetrics, source: Fon
         m.descent = upem * -0.2;
     }
 
-    return .{ .metrics = m, .source = if (found_any) .sniffed else .defaults };
+    return .{
+        .metrics = m,
+        .source = if (found_any) .sniffed else .defaults,
+        .has_underline = has_underline,
+        .has_strikeout = has_strikeout,
+    };
 }
 
 const TableDir = struct {
@@ -272,12 +297,37 @@ const TableDir = struct {
     records_offset: usize,
 };
 
-fn parseTableDirectory(blob: []const u8) ?TableDir {
+fn isValidSfntTag(tag: u32) bool {
+    return tag == 0x00010000 or // TrueType
+        tag == 0x4F54544F or // 'OTTO' (CFF/OpenType)
+        tag == 0x74727565 or // 'true' (Apple TrueType)
+        tag == 0x74797031; // 'typ1'
+}
+
+fn parseTableDirectoryIndex(blob: []const u8, face_index: u32) ?TableDir {
     if (blob.len < 12) return null;
-    const num_tables: usize = readU16BE(blob, 4);
-    if (num_tables > 64) return null;
-    if (blob.len < 12 + num_tables * 16) return null;
-    return .{ .num_tables = num_tables, .records_offset = 12 };
+    const tag = readU32BE(blob, 0);
+    var sfnt_offset: usize = 0;
+    if (tag == 0x74746366) {
+        // TrueType/OpenType Collection ('ttcf').
+        const num_fonts = readU32BE(blob, 8);
+        if (face_index >= num_fonts) return null;
+        const entry_off = 12 + @as(usize, face_index) * 4;
+        if (entry_off + 4 > blob.len) return null;
+        sfnt_offset = readU32BE(blob, entry_off);
+        if (sfnt_offset + 12 > blob.len) return null;
+        if (!isValidSfntTag(readU32BE(blob, sfnt_offset))) return null;
+    } else if (!isValidSfntTag(tag)) {
+        // Allow minimal synthetic sfnt blobs in unit tests only if tag == 0
+        // is not used, wait: reject non-sfnt tags except synthetic test blobs
+        // that start with 0x00010000 / OTTO / true / typ1.
+        return null;
+    }
+    const num_tables: usize = readU16BE(blob, sfnt_offset + 4);
+    if (num_tables > 512) return null;
+    const records_offset = sfnt_offset + 12;
+    if (records_offset + num_tables * 16 > blob.len) return null;
+    return .{ .num_tables = num_tables, .records_offset = records_offset };
 }
 
 fn findTable(blob: []const u8, dir: TableDir, tag: *const [4]u8) ?[]const u8 {
