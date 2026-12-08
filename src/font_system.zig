@@ -1123,15 +1123,17 @@ const ShaperResolver = struct {
     ) Candidates {
         var list: Candidates = .{ .primary = primary };
 
+        const forbidden = fallback.platformForbiddenFallback();
         const family_lists = [_][]const []const u8{
-            if (fallbackScript(script)) |fs| fallback.scriptFallbackUnix(fs, self.locale) else &.{},
-            fallback.PLATFORM_COMMON_FALLBACK,
+            if (fallbackScript(script)) |fs| fallback.platformScriptFallback(fs, self.locale) else &.{},
+            fallback.platformCommonFallback(),
         };
         for (family_lists) |families| {
             for (families) |family_name| {
                 for (matches) |m| {
                     if (!weightMatches(m) or !self.canUseFontSource(m.id)) continue;
                     const face = self.db.face(m.id) orelse continue;
+                    if (isForbiddenFace(face, forbidden)) continue;
                     if (!FontDb.faceHasFamily(face, family_name)) continue;
                     list.offer(m.id);
                     break;
@@ -1139,9 +1141,22 @@ const ShaperResolver = struct {
             }
         }
         for (matches) |m| {
-            if (self.canUseFontSource(m.id)) list.offer(m.id);
+            if (!self.canUseFontSource(m.id)) continue;
+            if (forbidden.len > 0) {
+                if (self.db.face(m.id)) |face| {
+                    if (isForbiddenFace(face, forbidden)) continue;
+                }
+            }
+            list.offer(m.id);
         }
         return list;
+    }
+
+    fn isForbiddenFace(face: *const FaceInfo, forbidden: []const []const u8) bool {
+        for (forbidden) |fb_name| {
+            if (FontDb.faceHasFamily(face, fb_name)) return true;
+        }
+        return false;
     }
 
     const Candidates = struct {
@@ -1179,7 +1194,7 @@ pub const FontSystem = struct {
     font_cache: std.AutoHashMap(FontCacheKey, ?FontCacheEntry),
     matches_cache: std.HashMap(FontMatchAttrs, []FontMatchKey, MatchContext, 80),
     support_cache: std.AutoHashMap(FontId, CodepointSupport),
-    monospace_ids: std.ArrayList(FontId),
+    monospace_ids: std.AutoHashMapUnmanaged(FontId, void) = .empty,
     /// Scratch buffer for shaping/layout (mirrors `shape_buffer` role).
     shape_scratch: std.ArrayList(u8),
     /// Scratch buffer for monospace fallback iteration
@@ -1539,18 +1554,13 @@ pub const FontSystem = struct {
         self.monospace_ids.clearRetainingCapacity();
         for (self.db.faces.items) |*f| {
             if (f.monospaced and !isEmojiPostScript(f.post_script_name)) {
-                try self.monospace_ids.append(self.allocator, f.id);
+                try self.monospace_ids.put(self.allocator, f.id, {});
             }
         }
-        std.mem.sort(FontId, self.monospace_ids.items, {}, std.sort.asc(FontId));
     }
 
     pub fn isMonospace(self: *const FontSystem, id: FontId) bool {
-        for (self.monospace_ids.items) |m| {
-            if (m == id) return true;
-            if (m > id) break;
-        }
-        return false;
+        return self.monospace_ids.contains(id);
     }
 
     /// Cached face-identity lookup, keyed by `(id, weight)`.

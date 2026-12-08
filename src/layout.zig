@@ -74,18 +74,22 @@ pub const LayoutGlyph = struct {
     metadata: usize,
     /// Cache key flags.
     cache_key_flags: CacheKeyFlags,
+    /// Ascender in pixels (`font_size * ascent`, upstream `b07cb90`).
+    ascender: f32 = 0,
+    /// Descender in pixels (`font_size * descent`, upstream `b07cb90`).
+    descender: f32 = 0,
 
     /// Convert to integer `PhysicalGlyph` for rendering.
     ///
-    /// Verbatim port of cosmic-text `LayoutGlyph::physical` (layout.rs:88-107):
-    /// X is binned + offset via `CacheKey::new`, Y is truncated (hinted) before
-    /// binning. `PhysicalGlyph.cache_key` is the real `glyph_cache.CacheKey`.
+    /// Verbatim port of cosmic-text `LayoutGlyph::physical` (layout.rs:88-107,
+    /// `90a0548` without `mul_add`): X is binned + offset via `CacheKey::new`,
+    /// Y is truncated (hinted) before binning.
     pub fn physical(self: LayoutGlyph, offset_x: f32, offset_y: f32, scale: f32) PhysicalGlyph {
         const x_off = self.font_size * self.x_offset;
         const y_off = self.font_size * self.y_offset;
-        const fx = @mulAdd(f32, self.x + x_off, scale, offset_x);
+        const fx = (self.x + x_off) * scale + offset_x;
         // Hinting snap in Y axis, matching `math::truncf` in cosmic-text.
-        const fy = @trunc(@mulAdd(f32, self.y - y_off, scale, offset_y));
+        const fy = @trunc((self.y - y_off) * scale + offset_y);
         const result = glyph_cache.CacheKey.new(
             self.font_id,
             self.glyph_id,
@@ -104,6 +108,12 @@ pub const GlyphRange = struct {
     end: usize,
 };
 
+/// Horizontal pixel range `[start, end)` of a decoration span.
+pub const XRange = struct {
+    start: f32,
+    end: f32,
+};
+
 /// A span of consecutive glyphs sharing the same text decoration.
 pub const DecorationSpan = struct {
     /// Range of glyph indices in `LayoutLine.glyphs` covered by this span.
@@ -114,6 +124,28 @@ pub const DecorationSpan = struct {
     color_opt: ?Color,
     /// Font size from the first glyph (used to scale EM-unit metrics).
     font_size: f32,
+
+    /// Horizontal extent of this span's glyphs within `glyphs` (the slice from
+    /// the containing `LayoutRun` or `LayoutLine`). Returns `0..0` if empty or
+    /// out of bounds. Safe for RTL runs where glyphs are in reverse x order
+    /// (upstream `DecorationSpan::x_range`, `#511`).
+    pub fn xRange(self: *const DecorationSpan, glyphs: []const LayoutGlyph) XRange {
+        if (self.glyph_range.start >= self.glyph_range.end or
+            self.glyph_range.end > glyphs.len)
+        {
+            return .{ .start = 0.0, .end = 0.0 };
+        }
+        var x_min: f32 = std.math.inf(f32);
+        var x_max: f32 = -std.math.inf(f32);
+        for (glyphs[self.glyph_range.start..self.glyph_range.end]) |*g| {
+            x_min = @min(x_min, g.x);
+            x_max = @max(x_max, g.x + g.w);
+        }
+        if (x_max > x_min) {
+            return .{ .start = x_min, .end = x_max };
+        }
+        return .{ .start = 0.0, .end = 0.0 };
+    }
 };
 
 /// A glyph with integer offsets and a real glyph-cache key, ready for rendering.
@@ -383,8 +415,8 @@ test "LayoutGlyph.physical matches glyph_cache.CacheKey.new for 3 samples" {
             g.glyph_id,
             g.font_size * off.scale,
             .{
-                .x = @mulAdd(f32, g.x + x_off, off.scale, off.x),
-                .y = @trunc(@mulAdd(f32, g.y - y_off, off.scale, off.y)),
+                .x = (g.x + x_off) * off.scale + off.x,
+                .y = @trunc((g.y - y_off) * off.scale + off.y),
             },
             g.font_weight.value,
             .{ .bits = g.cache_key_flags.bits },

@@ -4,8 +4,14 @@
 
 test {
     _ = @import("regressions.zig");
+    _ = @import("decoration_direction.zig");
+    _ = @import("decoration_no_reshape.zig");
+    _ = @import("decoration_rtl.zig");
+    _ = @import("decoration_wrap.zig");
+    _ = @import("decoration_x_range.zig");
     _ = @import("direction.zig");
     _ = @import("ellipsize_rendering.zig");
+    _ = @import("fast_path_default_gap.zig");
     _ = @import("richtext_layout.zig");
     _ = @import("shaping_and_rendering.zig");
     _ = @import("text_decorations.zig");
