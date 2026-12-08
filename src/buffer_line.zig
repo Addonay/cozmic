@@ -137,6 +137,25 @@ fn buildShapeLine(
     );
 }
 
+/// Fill layout-time span decorations into `scratch` (upstream `#511`).
+fn fillShapeLineDecorations(
+    line: *const ShapeLine,
+    allocator: Allocator,
+    font_system: *FontSystem,
+    attrs_list: *const AttrsList,
+    scratch: *ShapeBuffer,
+) ShapeError!void {
+    if (font_system.shaper()) |adapter| {
+        try line.fillSpanDecorations(allocator, adapter, attrs_list, scratch);
+        return;
+    }
+    var backend = shape_mod.CharmapAdapter{};
+    if (font_system.db.faces.items.len > 0) {
+        backend.monospaced_primary = font_system.isMonospace(font_system.db.faces.items[0].id);
+    }
+    try line.fillSpanDecorations(allocator, backend.adapter(), attrs_list, scratch);
+}
+
 /// Lay out a shaped line into `out` (wrap/align/ellipsize/justify).
 fn layoutShapeLine(
     line: *const ShapeLine,
@@ -422,18 +441,26 @@ pub const BufferLine = struct {
         return false;
     }
 
-    /// Set attrs list; resets shaping+layout when changed.
-    /// Takes ownership of `attrs_list` on change, releases it otherwise.
+    /// Set attrs list; resets shaping+layout when a shaping-relevant attribute
+    /// differs, or resets layout only when the change is confined to
+    /// `text_decoration` (upstream `#511`). Takes ownership of `attrs_list`.
+    /// Returns true if shaping was reset.
     pub fn setAttrsList(self: *BufferLine, attrs_list: AttrsList) bool {
-        if (!self.attrs_list.eql(&attrs_list)) {
+        if (self.attrs_list.eql(&attrs_list)) {
+            var owned = attrs_list;
+            owned.deinit();
+            return false;
+        }
+        if (self.attrs_list.eqShapeAttrs(&attrs_list)) {
             self.attrs_list.deinit();
             self.attrs_list = attrs_list;
-            self.resetShaping();
-            return true;
+            self.resetLayout();
+            return false;
         }
-        var owned = attrs_list;
-        owned.deinit();
-        return false;
+        self.attrs_list.deinit();
+        self.attrs_list = attrs_list;
+        self.resetShaping();
+        return true;
     }
 
     /// Set alignment; resets layout only. `null` means direction default
@@ -656,6 +683,16 @@ pub const BufferLine = struct {
             reclaimLayoutList(&list);
             drainShapePools(&self.shape_buffer, self.allocator);
             const shape_ptr = self.shape(font_system, tab_width, direction) catch |err| {
+                self.layout_cache = .{ .unused = list };
+                return err;
+            };
+            fillShapeLineDecorations(
+                shape_ptr,
+                self.allocator,
+                font_system,
+                &self.attrs_list,
+                &self.shape_buffer,
+            ) catch |err| {
                 self.layout_cache = .{ .unused = list };
                 return err;
             };

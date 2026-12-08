@@ -44,6 +44,7 @@ const std = @import("std");
 const attrs_mod = @import("attrs.zig");
 const layout = @import("layout.zig");
 const unicode = @import("unicode.zig");
+pub const GlyphRange = layout.GlyphRange;
 
 pub const ShapeError = error{
     OutOfMemory,
@@ -126,13 +127,14 @@ fn familyIsNamed(a: *const attrs_mod.AttrsOwned) bool {
     };
 }
 
-/// `Attrs::compatible` (attrs.rs:413-418): same shaping-relevant font
-/// selection, so one HarfBuzz run covers both.
+/// `Attrs::compatible` (attrs.rs:413-418, `6171673`): same shaping-relevant
+/// font selection & OpenType features, so one HarfBuzz run covers both.
 pub fn attrsCompatible(a: *const attrs_mod.AttrsOwned, b: *const attrs_mod.AttrsOwned) bool {
     return a.family_owned.eql(&b.family_owned) and
         a.stretch.eql(b.stretch) and
         a.style.eql(b.style) and
-        a.weight.eql(b.weight);
+        a.weight.eql(b.weight) and
+        a.font_features.eql(&b.font_features);
 }
 
 fn letterSpacing(a: *const attrs_mod.AttrsOwned) f32 {
@@ -291,6 +293,10 @@ pub const ShapeBuffer = struct {
     visual_lines: std.ArrayList(VisualLine) = .empty,
     cached_visual_lines: std.ArrayList(VisualLine) = .empty,
     glyph_sets: std.ArrayList(std.ArrayList(LayoutGlyph)) = .empty,
+    /// Flat per-layout decoration spans and per-ShapeSpan offset ranges
+    /// populated by `ShapeLine.fillSpanDecorations` (upstream `#511`).
+    span_decoration_data: std.ArrayList(DecoRange) = .empty,
+    span_decoration_offsets: std.ArrayList(GlyphRange) = .empty,
 
     pub fn init() ShapeBuffer {
         return .{};
@@ -308,6 +314,8 @@ pub const ShapeBuffer = struct {
         self.cached_visual_lines.deinit(alloc);
         for (self.glyph_sets.items) |*g| g.deinit(alloc);
         self.glyph_sets.deinit(alloc);
+        self.span_decoration_data.deinit(alloc);
+        self.span_decoration_offsets.deinit(alloc);
     }
 
     pub fn takeVisualLine(self: *ShapeBuffer) VisualLine {
@@ -848,73 +856,68 @@ pub fn adjustGlyphEnds(glyphs: []ShapeGlyph, rtl: bool) void {
 // shape_run (shape.rs:298-438) + missing-glyph splice
 // ---------------------------------------------------------------------------
 
-/// Splice fallback-font glyphs over the primary run, verbatim from
-/// shape.rs:373-424: skip clusters that are not missing or still missing in
-/// the fallback, drop covered missing starts, remove prior glyphs in range,
-/// insert fallback glyphs in range.
+/// Non-quadratic fallback glyph splice (upstream `2b4c6be`): keeps fallback
+/// glyphs covering clusters that were missing in primary and resolved in the
+/// fallback, removes replaced primary glyphs in one linear pass, appends the
+/// new glyphs, and restores monotonic cluster order.
 pub fn spliceFallback(
     glyphs: *std.ArrayList(ShapeGlyph),
     alloc: std.mem.Allocator,
     glyph_start: usize,
-    fb_glyphs: *std.ArrayList(ShapeGlyph),
+    fb_glyphs: []const ShapeGlyph,
     fb_missing: []const usize,
-    missing: *std.ArrayList(usize),
-) ShapeError!void {
-    var fb_i: usize = 0;
-    while (fb_i < fb_glyphs.items.len) {
-        const start = fb_glyphs.items[fb_i].start;
-        const end = fb_glyphs.items[fb_i].end;
+    missing: *std.AutoHashMapUnmanaged(usize, void),
+    span_rtl: bool,
+) ShapeError!bool {
+    var fb_miss_set: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    defer fb_miss_set.deinit(alloc);
+    try fb_miss_set.ensureTotalCapacity(alloc, @intCast(fb_missing.len));
+    for (fb_missing) |m| fb_miss_set.putAssumeCapacity(m, {});
 
-        var in_missing = false;
-        for (missing.items) |m| {
-            if (m == start) {
-                in_missing = true;
-                break;
-            }
-        }
-        var in_fb_missing = false;
-        for (fb_missing) |m| {
-            if (m == start) {
-                in_fb_missing = true;
-                break;
-            }
-        }
-        if (!in_missing or in_fb_missing) {
-            fb_i += 1;
-            continue;
-        }
+    var kept: std.ArrayList(ShapeGlyph) = .empty;
+    defer kept.deinit(alloc);
+    var added: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    defer added.deinit(alloc);
 
-        var missing_i: usize = 0;
-        while (missing_i < missing.items.len) {
-            if (missing.items[missing_i] >= start and missing.items[missing_i] < end) {
-                _ = missing.orderedRemove(missing_i);
-            } else {
-                missing_i += 1;
-            }
-        }
-
-        var i: usize = glyph_start;
-        while (i < glyphs.items.len) {
-            if (glyphs.items[i].start >= start and glyphs.items[i].end <= end) break;
-            i += 1;
-        }
-        while (i < glyphs.items.len) {
-            if (glyphs.items[i].start >= start and glyphs.items[i].end <= end) {
-                _ = glyphs.orderedRemove(i);
-            } else {
-                break;
-            }
-        }
-        while (fb_i < fb_glyphs.items.len) {
-            if (fb_glyphs.items[fb_i].start >= start and fb_glyphs.items[fb_i].end <= end) {
-                const fb_glyph = fb_glyphs.orderedRemove(fb_i);
-                try glyphs.insert(alloc, i, fb_glyph);
-                i += 1;
-            } else {
-                break;
+    for (fb_glyphs) |g| {
+        if (missing.contains(g.start) and !fb_miss_set.contains(g.start)) {
+            try kept.append(alloc, g);
+            var pos = g.start;
+            while (pos < g.end) : (pos += 1) {
+                _ = missing.remove(pos);
+                try added.put(alloc, pos, {});
             }
         }
     }
+    if (added.count() == 0) return false;
+
+    // Remove replaced primary glyphs in a single O(G) compaction pass.
+    var write_i = glyph_start;
+    var read_i = glyph_start;
+    while (read_i < glyphs.items.len) : (read_i += 1) {
+        if (!added.contains(glyphs.items[read_i].start)) {
+            glyphs.items[write_i] = glyphs.items[read_i];
+            write_i += 1;
+        }
+    }
+    glyphs.items.len = write_i;
+
+    try glyphs.appendSlice(alloc, kept.items);
+    const run_slice = glyphs.items[glyph_start..];
+    if (span_rtl) {
+        std.mem.sort(ShapeGlyph, run_slice, {}, struct {
+            fn lessThan(_: void, a: ShapeGlyph, b: ShapeGlyph) bool {
+                return a.start > b.start;
+            }
+        }.lessThan);
+    } else {
+        std.mem.sort(ShapeGlyph, run_slice, {}, struct {
+            fn lessThan(_: void, a: ShapeGlyph, b: ShapeGlyph) bool {
+                return a.start < b.start;
+            }
+        }.lessThan);
+    }
+    return true;
 }
 
 /// Shape one bidi/atomic run with font fallback (shape.rs:298-438).
@@ -945,13 +948,6 @@ pub fn shapeRun(
     adapter.setWeight(query.weight);
     var primary = adapter.fontFor(query) orelse adapter.primaryFont();
 
-    // First-use broken primary (shape.rs:326-348): a resolver can return a
-    // face whose lazy load only fails when it is first used (e.g. a stale
-    // fontconfig entry whose file was deleted), and the failure is only then
-    // negatively cached. Re-resolve once through `fontFor` — the failed id is
-    // now skipped by `canUse` — and retry shaping with the next candidate.
-    // When there is no usable alternative the error is returned unchanged
-    // (upstream has no missing-glyph degradation for the primary either).
     var primary_retried = false;
     const glyph_start = out.items.len;
     const first = while (true) {
@@ -969,36 +965,26 @@ pub fn shapeRun(
     defer alloc.free(first.glyphs);
     try out.appendSlice(alloc, first.glyphs);
 
-    var missing: std.ArrayList(usize) = .empty;
-    defer missing.deinit(alloc);
-    try missing.appendSlice(alloc, first.missing);
+    if (first.missing.len == 0) return;
 
-    // Fallback loop (shape.rs:350-425). `check_missing` diagnostics are a
-    // backend logging concern and intentionally have no equivalent here.
+    var missing: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    defer missing.deinit(alloc);
+    try missing.ensureTotalCapacity(alloc, @intCast(first.missing.len));
+    for (first.missing) |m| missing.putAssumeCapacity(m, {});
+
+    // Fallback loop (shape.rs:350-425, `2b4c6be` non-quadratic).
     var attempt: usize = 0;
-    while (missing.items.len > 0) {
+    while (missing.count() > 0) {
         const fb = adapter.fallbackFor(query, script, attempt) orelse break;
         attempt += 1;
-        // An unloadable fallback candidate is skipped, not fatal: the
-        // attempt counter already moved on, so the next candidate is tried.
-        // Only OOM (and other run errors) abort the run.
         const fb_res = shapeFallback(alloc, adapter, fb, line, attrs, start_run, end_run, span_rtl) catch |err| {
             if (err == error.FontUnavailable) continue;
             return err;
         };
         defer alloc.free(fb_res.missing);
         defer alloc.free(fb_res.glyphs);
-        var fb_list: std.ArrayList(ShapeGlyph) = .empty;
-        defer fb_list.deinit(alloc);
-        // Move into a list for orderedRemove-based splicing.
-        try fb_list.appendSlice(alloc, fb_res.glyphs);
-        const missing_before = missing.items.len;
-        try spliceFallback(out, alloc, glyph_start, &fb_list, fb_res.missing, &missing);
-        // Report whether this candidate covered any previously missing glyph
-        // (drives backend fallback memoization; no-op without the hook).
-        adapter.noteFallback(query, script, fb, missing.items.len < missing_before);
-        // Leftover fallback glyphs (outside missing ranges) are dropped here,
-        // matching Rust where `fb_glyphs` is discarded at loop end.
+        const covered = try spliceFallback(out, alloc, glyph_start, fb_res.glyphs, fb_res.missing, &missing, span_rtl);
+        adapter.noteFallback(query, script, fb, covered);
     }
 }
 
@@ -1391,6 +1377,8 @@ pub const ShapeGlyph = struct {
             .color_opt = self.color_opt,
             .metadata = self.metadata,
             .cache_key_flags = self.flags,
+            .ascender = font_size * self.ascent,
+            .descender = font_size * self.descent,
         };
     }
 };
@@ -1518,6 +1506,13 @@ pub fn isSimpleAsciiWord(line: []const u8, word_range_start: usize, word_range_e
         if (word_range_end <= s.start or s.end <= word_range_start) continue;
         if (!attrsCompatible(attrs_start, &s.attrs)) return false;
     }
+    // Upstream `ae81b6e`: any uncovered gap falls back to `default_attrs`,
+    // which must also be compatible with `attrs_start`.
+    if (attrs.hasGap(word_range_start, word_range_end) and
+        !attrsCompatible(attrs_start, &attrs.default_attrs))
+    {
+        return false;
+    }
     return true;
 }
 
@@ -1574,18 +1569,97 @@ pub const DecoRange = struct {
     data: GlyphDecorationData,
 };
 
-/// A shaped span for bidirectional processing (shape.rs:914-923).
+/// A shaped span for bidirectional processing (shape.rs:914-923, `#511`).
 pub const ShapeSpan = struct {
     level: Level = LEVEL_LTR,
     words: []ShapeWord = &.{},
-    decorations: []DecoRange = &.{},
+    /// Byte range within the parent line covered by this span; used to resolve
+    /// decoration ranges at layout time without reshaping (`#511`).
+    byte_range: GlyphRange = .{ .start = 0, .end = 0 },
 
     pub fn deinitChildren(self: *ShapeSpan, alloc: std.mem.Allocator) void {
         for (self.words) |*w| w.deinitChildren(alloc);
         if (self.words.len > 0) alloc.free(self.words);
         self.words = &.{};
-        if (self.decorations.len > 0) alloc.free(self.decorations);
-        self.decorations = &.{};
+    }
+
+    /// Resolve decoration ranges for this span into `out`, returning the slice
+    /// range appended to `out` (upstream `ShapeSpan::decorations_into`, `#511`).
+    pub fn decorationsInto(
+        self: *const ShapeSpan,
+        alloc: std.mem.Allocator,
+        adapter: ShapeAdapter,
+        attrs: *const AttrsList,
+        out: *std.ArrayList(DecoRange),
+    ) ShapeError!GlyphRange {
+        const start_idx = out.items.len;
+        const span_start = self.byte_range.start;
+        const span_end = self.byte_range.end;
+        if (span_start >= span_end) return .{ .start = start_idx, .end = start_idx };
+
+        var any_decoration = attrs.default_attrs.text_decoration.has_decoration();
+        if (!any_decoration) {
+            for (attrs.spans.items) |*s| {
+                const st = @max(s.start, span_start);
+                const en = @min(s.end, span_end);
+                if (st < en and s.attrs.text_decoration.has_decoration()) {
+                    any_decoration = true;
+                    break;
+                }
+            }
+        }
+        if (!any_decoration) return .{ .start = start_idx, .end = start_idx };
+
+        // Primary font metrics from the first shaped glyph (Pango convention).
+        var primary: ?ShapingFontMetrics = null;
+        for (self.words) |*w| {
+            if (w.glyphs.len > 0) {
+                primary = adapter.fontMetrics(w.glyphs[0].font_id);
+                break;
+            }
+        }
+        const pm = primary orelse return .{ .start = start_idx, .end = start_idx };
+        const deco = decorationMetrics(
+            pm.underline,
+            pm.strikethrough,
+            pm.units_per_em,
+            pm.ascent_units,
+        );
+        const ul = deco.underline;
+        const st_m = deco.strikethrough;
+        const deco_ascent = if (pm.units_per_em > 0) deco.ascent else pm.ascent;
+        var covered_end = span_start;
+        for (attrs.spans.items) |*s| {
+            const st = @max(s.start, span_start);
+            const en = @min(s.end, span_end);
+            if (st >= en) continue;
+            if (covered_end < st and attrs.default_attrs.text_decoration.has_decoration()) {
+                try out.append(alloc, .{ .start = covered_end, .end = st, .data = .{
+                    .text_decoration = attrs.default_attrs.text_decoration,
+                    .underline_metrics = ul,
+                    .strikethrough_metrics = st_m,
+                    .ascent = deco_ascent,
+                } });
+            }
+            covered_end = en;
+            if (s.attrs.text_decoration.has_decoration()) {
+                try out.append(alloc, .{ .start = st, .end = en, .data = .{
+                    .text_decoration = s.attrs.text_decoration,
+                    .underline_metrics = ul,
+                    .strikethrough_metrics = st_m,
+                    .ascent = deco_ascent,
+                } });
+            }
+        }
+        if (covered_end < span_end and attrs.default_attrs.text_decoration.has_decoration()) {
+            try out.append(alloc, .{ .start = covered_end, .end = span_end, .data = .{
+                .text_decoration = attrs.default_attrs.text_decoration,
+                .underline_metrics = ul,
+                .strikethrough_metrics = st_m,
+                .ascent = deco_ascent,
+            } });
+        }
+        return .{ .start = start_idx, .end = out.items.len };
     }
 };
 
@@ -1749,79 +1823,10 @@ pub fn buildSpan(
     const owned_words = try words.toOwnedSlice(alloc);
     applySpanReversals(owned_words, line_rtl, levelIsRtl(level));
 
-    // Decoration spans, verbatim from shape.rs:1125-1208.
-    var decorations: std.ArrayList(DecoRange) = .empty;
-    errdefer decorations.deinit(alloc);
-    var any_decoration = attrs.default_attrs.text_decoration.has_decoration();
-    if (!any_decoration) {
-        for (attrs.spans.items) |*s| {
-            const st = @max(s.start, span_start);
-            const en = @min(s.end, span_end);
-            if (st < en and s.attrs.text_decoration.has_decoration()) {
-                any_decoration = true;
-                break;
-            }
-        }
-    }
-    if (any_decoration) {
-        // Primary font metrics from the first shaped glyph (Pango convention).
-        var primary: ?ShapingFontMetrics = null;
-        for (owned_words) |*w| {
-            if (w.glyphs.len > 0) {
-                primary = adapter.fontMetrics(w.glyphs[0].font_id);
-                break;
-            }
-        }
-        if (primary) |pm| {
-            // Font-provided decoration metrics (shape.rs:710-731): the
-            // underline/strikeout offsets and thicknesses scale by font size.
-            const deco = decorationMetrics(
-                pm.underline,
-                pm.strikethrough,
-                pm.units_per_em,
-                pm.ascent_units,
-            );
-            const ul = deco.underline;
-            const st_m = deco.strikethrough;
-            const deco_ascent = if (pm.units_per_em > 0) deco.ascent else pm.ascent;
-            var covered_end = span_start;
-            for (attrs.spans.items) |*s| {
-                const st = @max(s.start, span_start);
-                const en = @min(s.end, span_end);
-                if (st >= en) continue;
-                if (covered_end < st and attrs.default_attrs.text_decoration.has_decoration()) {
-                    try decorations.append(alloc, .{ .start = covered_end, .end = st, .data = .{
-                        .text_decoration = attrs.default_attrs.text_decoration,
-                        .underline_metrics = ul,
-                        .strikethrough_metrics = st_m,
-                        .ascent = deco_ascent,
-                    } });
-                }
-                covered_end = en;
-                if (s.attrs.text_decoration.has_decoration()) {
-                    try decorations.append(alloc, .{ .start = st, .end = en, .data = .{
-                        .text_decoration = s.attrs.text_decoration,
-                        .underline_metrics = ul,
-                        .strikethrough_metrics = st_m,
-                        .ascent = deco_ascent,
-                    } });
-                }
-            }
-            if (covered_end < span_end and attrs.default_attrs.text_decoration.has_decoration()) {
-                try decorations.append(alloc, .{ .start = covered_end, .end = span_end, .data = .{
-                    .text_decoration = attrs.default_attrs.text_decoration,
-                    .underline_metrics = ul,
-                    .strikethrough_metrics = st_m,
-                    .ascent = deco_ascent,
-                } });
-            }
-        }
-    }
-
     return .{
         .level = level,
         .words = owned_words,
-        .decorations = try decorations.toOwnedSlice(alloc),
+        .byte_range = .{ .start = span_start, .end = span_end },
     };
 }
 
@@ -2043,8 +2048,26 @@ pub const ShapeLine = struct {
         self.ellipsis_span = .{
             .level = if (rtl) LEVEL_RTL else LEVEL_LTR,
             .words = ewords,
-            .decorations = &.{},
+            .byte_range = .{ .start = 0, .end = 0 },
         };
+    }
+
+    /// Resolve layout-time decorations for every span into `buf`'s reusable
+    /// scratch storage (upstream `ShapeLine::fill_span_decorations`, `#511`).
+    pub fn fillSpanDecorations(
+        self: *const ShapeLine,
+        alloc: std.mem.Allocator,
+        adapter: ShapeAdapter,
+        attrs: *const AttrsList,
+        buf: *ShapeBuffer,
+    ) ShapeError!void {
+        buf.span_decoration_data.clearRetainingCapacity();
+        buf.span_decoration_offsets.clearRetainingCapacity();
+        try buf.span_decoration_offsets.ensureTotalCapacity(alloc, self.spans.len);
+        for (self.spans) |*span| {
+            const range = try span.decorationsInto(alloc, adapter, attrs, &buf.span_decoration_data);
+            buf.span_decoration_offsets.appendAssumeCapacity(range);
+        }
     }
 
     /// Words for a span index, honouring the ellipsis sentinel
@@ -2830,11 +2853,9 @@ pub const ShapeLine = struct {
                                     blanks = 0;
                                     total_n += 1;
                                     total_h += line_h;
-                                    const resume_pos: WordGlyphPos = if (i > 0 and span.words[i - 1].blank)
-                                        .{ .word = i - 1, .glyph = 0 }
-                                    else
-                                        .{ .word = i, .glyph = 0 };
-                                    if (try ctx.tryLastLine(&current, .{ .span = span_index, .word = resume_pos.word, .glyph = resume_pos.glyph }, &total_n, &total_h)) break :outer;
+                                    // Upstream `c5d3205`: resume directly at word `i` without
+                                    // dragging a dropped trailing blank onto the ellipsized last line.
+                                    if (try ctx.tryLastLine(&current, .{ .span = span_index, .word = i, .glyph = 0 }, &total_n, &total_h)) break :outer;
                                 }
                                 if (word.blank) {
                                     word_range_width = 0;
@@ -2886,6 +2907,8 @@ pub const ShapeLine = struct {
                     .alignment = alignment,
                     .match_mono_width = match_mono_width,
                     .hinting = hinting,
+                    .span_deco_data = buf.span_decoration_data.items,
+                    .span_deco_offsets = buf.span_decoration_offsets.items,
                 });
                 errdefer ll.deinit();
                 try out.append(alloc, ll);
@@ -2959,6 +2982,8 @@ pub const ShapeLine = struct {
             .max_descent = &max_descent,
             .glyphs = &glyphs,
             .decorations = &decorations,
+            .span_deco_data = args.span_deco_data,
+            .span_deco_offsets = args.span_deco_offsets,
             .alloc = alloc,
         };
         if (self.rtl) {
@@ -2999,6 +3024,8 @@ const EmitLineArgs = struct {
     alignment: Align,
     match_mono_width: ?f32,
     hinting: Hinting,
+    span_deco_data: []const DecoRange = &.{},
+    span_deco_offsets: []const GlyphRange = &.{},
 };
 
 const EllipsizeCtx = struct {
@@ -3042,6 +3069,8 @@ const EmitCtx = struct {
     max_descent: *f32,
     glyphs: *std.ArrayList(LayoutGlyph),
     decorations: *std.ArrayList(DecorationSpan),
+    span_deco_data: []const DecoRange,
+    span_deco_offsets: []const GlyphRange,
     alloc: std.mem.Allocator,
 
     fn processRange(self: *EmitCtx, range: Range) ShapeError!void {
@@ -3049,7 +3078,12 @@ const EmitCtx = struct {
         for (self.vl.ranges.items[range.start..range.end]) |*r| {
             const is_ellipsis = r.span == ELLIPSIS_SPAN;
             const span_words = try self.line.getSpanWords(r.span);
-            const deco_spans: []const DecoRange = if (is_ellipsis) &.{} else self.line.spans[r.span].decorations;
+            const deco_spans: []const DecoRange = if (is_ellipsis or r.span >= self.span_deco_offsets.len)
+                &.{}
+            else blk: {
+                const off = self.span_deco_offsets[r.span];
+                break :blk self.span_deco_data[off.start..off.end];
+            };
             var deco_cursor: usize = 0;
             const stop = r.end.word + @as(usize, if (r.end.glyph != 0) 1 else 0);
             var i = r.start.word;
@@ -3110,10 +3144,13 @@ const EmitCtx = struct {
                     else
                         null;
                     const gi = self.glyphs.items.len - 1;
-                    const extends = if (self.decorations.items.len > 0 and match_deco != null)
-                        std.meta.eql(self.decorations.items[self.decorations.items.len - 1].data, match_deco.?.data)
-                    else
-                        false;
+                    // Upstream `da8115a` / `#511`: only extend an existing span
+                    // when it immediately precedes this glyph (never bridge across
+                    // an undecorated gap).
+                    const extends = if (self.decorations.items.len > 0 and match_deco != null) blk: {
+                        const last = &self.decorations.items[self.decorations.items.len - 1];
+                        break :blk last.glyph_range.end == gi and std.meta.eql(last.data, match_deco.?.data);
+                    } else false;
                     if (extends) {
                         self.decorations.items[self.decorations.items.len - 1].glyph_range.end = gi + 1;
                     } else if (match_deco) |md| {

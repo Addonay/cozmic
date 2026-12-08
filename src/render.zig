@@ -205,23 +205,12 @@ fn drawDecorationSpan(renderer: Renderer, run: LayoutRun, span: *const layout.De
     if (span.glyph_range.end > run.glyphs.len) return;
     std.debug.assert(span.glyph_range.start <= run.glyphs.len);
     if (span.glyph_range.start > run.glyphs.len) return;
-    const glyphs = run.glyphs[span.glyph_range.start..span.glyph_range.end];
-    // No `glyphs.len == 0` check: `start < end` plus the bounds checks above
-    // guarantee a non-empty slice, so the old third guard was dead.
-
     const deco = &span.data;
     const td = &deco.text_decoration;
     const font_size = span.font_size;
 
-    // Compute x extent as min/max over all glyphs, not first/last,
-    // because RTL paragraphs store glyphs in right-to-left order.
-    var x_min: f32 = std.math.inf(f32);
-    var x_max: f32 = -std.math.inf(f32);
-    for (glyphs) |*g| {
-        x_min = @min(x_min, g.x);
-        x_max = @max(x_max, g.x + g.w);
-    }
-    const width = x_max - x_min;
+    const xr = span.xRange(run.glyphs);
+    const width = xr.end - xr.start;
     if (width <= 0) return;
     // Saturating: Rust `width as u32` saturates (NaN->0, neg->0, inf->MAX);
     // Zig `@intFromFloat` would trap, so use the helper. NaN width (e.g.
@@ -229,7 +218,7 @@ fn drawDecorationSpan(renderer: Renderer, run: LayoutRun, span: *const layout.De
     const w: u32 = floatToU32Saturating(width);
     // Ceil guard: a positive width that truncates to zero draws nothing.
     if (w == 0) return;
-    const x_start = x_min;
+    const x_start = xr.start;
 
     // Underline.
     switch (td.underline) {
