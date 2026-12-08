@@ -1,14 +1,11 @@
 //! Port of cosmic-text `bidi_para.rs` (paragraph iterator).
 //!
-//! Self-contained: no dependency on `unicode-bidi` yet. Implements the ASCII
-//! fast path from cosmic-text (no control characters except `\n`, `\r`,
-//! `\t`) plus the full `BidiClass::B` paragraph-separator set for complex
-//! text: LF (`\n`), CR (`\r`), VT (`0x0B`), FF (`0x0C`), NEL (U+0085,
-//! UTF-8 `C2 85`), PS (U+2029, UTF-8 `E2 80 A9`).
-//! `\r\n` and `\n\r` are consumed as single separators (matching Rust
-//! `LineIter` two-byte preference); lone `\r` splits like `BidiInfo`.
-//! TODO(bidi): port per-paragraph embedding levels (`BidiInfo` analysis) for
-//! complex text; separators are done, levels still default to LTR.
+//! Implements the ASCII fast path from cosmic-text (no control characters
+//! except `\n`, `\r`, `\t`) plus the full UAX#9 `BidiClass::B` paragraph-
+//! separator set for complex text: LF (`\n`), CR (`\r`), FS (`0x1C`),
+//! GS (`0x1D`), RS (`0x1E`), NEL (U+0085, UTF-8 `C2 85`), PS (U+2029,
+//! UTF-8 `E2 80 A9`). `\r\n` is consumed as a single separator per UAX#9;
+//! `\n\r` is two separators (LF followed by CR).
 
 const std = @import("std");
 
@@ -49,12 +46,9 @@ pub fn isAsciiSimple(text: []const u8) bool {
 /// checks `BidiClass::B`.
 fn stripTrailingSeparator(paragraph: []const u8) []const u8 {
     if (paragraph.len == 0) return paragraph;
-    // Trailing CR from a CRLF split.
-    if (paragraph[paragraph.len - 1] == '\r') {
-        return paragraph[0 .. paragraph.len - 1];
-    }
-    // VT (0x0B) and FF (0x0C) paragraph separators.
-    if (paragraph[paragraph.len - 1] == 0x0B or paragraph[paragraph.len - 1] == 0x0C) {
+    const last = paragraph[paragraph.len - 1];
+    // Trailing CR, FS (0x1C), GS (0x1D), RS (0x1E) — UAX#9 BidiClass::B.
+    if (last == '\r' or last == 0x1C or last == 0x1D or last == 0x1E) {
         return paragraph[0 .. paragraph.len - 1];
     }
     // U+0085 NEXT LINE (UTF-8: C2 85).
@@ -111,19 +105,14 @@ pub const BidiParagraphs = struct {
 
     fn nextAscii(self: *BidiParagraphs) ?[]const u8 {
         if (self.pos >= self.text.len) return null;
-        // Split on `\r` and `\n`, preferring `\r\n` / `\n\r` as single
-        // separators (Rust `LineIter` preference). Lone `\r` splits too,
-        // matching `BidiInfo` (Rust's ASCII fast path only splits `\n`; we
-        // intentionally split lone `\r` as well to match `BidiInfo`).
+        // Split on `\r` and `\n`; `\r\n` is a single separator per UAX#9,
+        // while `\n\r` is two separators (LF followed by CR).
         var i = self.pos;
         while (i < self.text.len) {
             const b = self.text[i];
             if (b == '\r' or b == '\n') {
                 const paragraph = self.text[self.pos..i];
-                // Two-byte preference: consume both bytes as one separator.
                 if (b == '\r' and i + 1 < self.text.len and self.text[i + 1] == '\n') {
-                    self.pos = i + 2;
-                } else if (b == '\n' and i + 1 < self.text.len and self.text[i + 1] == '\r') {
                     self.pos = i + 2;
                 } else {
                     self.pos = i + 1;
@@ -139,11 +128,8 @@ pub const BidiParagraphs = struct {
 
     fn nextFull(self: *BidiParagraphs) ?[]const u8 {
         if (self.pos >= self.text.len) return null;
-        // Full `BidiClass::B` set: LF, CR, VT, FF, NEL, PS.
-        // `\r\n` / `\n\r` consume both bytes as one separator.
-        // Byte scanning stays on UTF-8 boundaries: ASCII separators never
-        // appear inside multibyte sequences, and NEL/PS are matched as full
-        // UTF-8 sequences.
+        // Full UAX#9 `BidiClass::B` set: LF, CR, FS (0x1C), GS (0x1D),
+        // RS (0x1E), NEL (U+0085), PS (U+2029). Only `\r\n` consumes two bytes.
         var i = self.pos;
         while (i < self.text.len) {
             const b = self.text[i];
@@ -151,13 +137,11 @@ pub const BidiParagraphs = struct {
                 const paragraph = self.text[self.pos..i];
                 if (b == '\r' and i + 1 < self.text.len and self.text[i + 1] == '\n') {
                     self.pos = i + 2;
-                } else if (b == '\n' and i + 1 < self.text.len and self.text[i + 1] == '\r') {
-                    self.pos = i + 2;
                 } else {
                     self.pos = i + 1;
                 }
                 return stripTrailingSeparator(paragraph);
-            } else if (b == 0x0B or b == 0x0C) {
+            } else if (b == 0x1C or b == 0x1D or b == 0x1E) {
                 const paragraph = self.text[self.pos..i];
                 self.pos = i + 1;
                 return stripTrailingSeparator(paragraph);
@@ -251,7 +235,7 @@ test "lone CR splits paragraphs" {
     try std.testing.expect(it2.next() == null);
 }
 
-test "CRLF and LFCR are single separators" {
+test "CRLF is single separator while LFCR is two" {
     var buf: [8][]const u8 = undefined;
     // `\r\n` is one separator, not two.
     {
@@ -260,24 +244,31 @@ test "CRLF and LFCR are single separators" {
         try std.testing.expectEqualStrings("b", it.next().?);
         try std.testing.expect(it.next() == null);
     }
-    // `\n\r` is one separator (LineIter preference).
+    // `\n\r` is two separators per UAX#9 (LF then CR), yielding an empty paragraph.
     {
         var it = BidiParagraphs.init("a\n\rb");
         try std.testing.expectEqualStrings("a", it.next().?);
+        try std.testing.expectEqualStrings("", it.next().?);
         try std.testing.expectEqualStrings("b", it.next().?);
         try std.testing.expect(it.next() == null);
     }
     _ = collectForTest("", &buf);
 }
 
-test "VT and FF split paragraphs (full path)" {
-    // VT/FF are disallowed in the ASCII fast path, so these take `nextFull`.
-    var it = BidiParagraphs.init("a\x0Bb\x0Cc");
+test "FS/GS/RS split paragraphs while VT/FF do not (UAX#9 BidiClass::B)" {
+    var it = BidiParagraphs.init("a\x1Cb\x1Dc\x1Ed");
     try std.testing.expect(!it.fast_path);
     try std.testing.expectEqualStrings("a", it.next().?);
     try std.testing.expectEqualStrings("b", it.next().?);
     try std.testing.expectEqualStrings("c", it.next().?);
+    try std.testing.expectEqualStrings("d", it.next().?);
     try std.testing.expect(it.next() == null);
+
+    // VT (BidiClass::S) and FF (BidiClass::WS) are not BidiClass::B separators.
+    var it2 = BidiParagraphs.init("a\x0Bb\x0Cc");
+    try std.testing.expect(!it2.fast_path);
+    try std.testing.expectEqualStrings("a\x0Bb\x0Cc", it2.next().?);
+    try std.testing.expect(it2.next() == null);
 }
 
 test "NEL and PS split paragraphs (full path)" {

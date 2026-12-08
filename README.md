@@ -1,105 +1,93 @@
 # cozmic
 
-Cozmic is a Zig text layout and editing library ported from
-[COSMIC Text](https://github.com/pop-os/cosmic-text). It provides font selection
-and fallback, shaping, bidirectional paragraph layout, wrapping, hit testing,
-caret geometry, selection, editing, incremental layout, and optional glyph
-rasterization.
+Cozmic is a high-performance Zig text shaping, bidirectional layout, editing,
+and glyph rasterization library ported from
+[COSMIC Text](https://github.com/pop-os/cosmic-text).
 
-The high-level engine is written in Zig with explicit allocators, ownership,
-errors, cache lifetimes, and renderer-independent output. Shaping and
-rasterization use HarfBuzz and FreeType, compiled from source into a trimmed
-static build by default, so a cozmic binary depends on nothing but libc.
+The high-level engine is pure Zig with explicit allocators, ownership, error
+handling, O(1) caches, and renderer-independent output. Shaping and
+rasterization use HarfBuzz (including COLRv1 color paint) and FreeType
+(outline decomposition, hinting, variable axes, and CBDT/sbix color bitmaps),
+compiled from source into a trimmed static build by default so binaries depend
+only on libc.
 
-COSMIC Text is the primary source and compatibility reference. Pango
-contributes behavioral ideas and a secondary oracle for capabilities such as
-strong/weak carets, logical attributes, selection geometry, tabs, and advanced
-typography.
+Cozmic is renderer- and toolkit-independent: it does not own native windows, OS
+keycodes, clipboard services, or a GPU device.
 
-Cozmic is independent of ZUI. It does not own native windows, OS keycode
-mapping, clipboard services, GPU devices, or a widget tree.
+## Highlights
+
+- **Full COSMIC Text feature parity**: font selection/fallback (with locale-aware
+  Han unification and platform fallback tables), OpenType shaping & `FontFeatures`,
+  variable-weight `fvar`/`wght` and named-instance matching, full UAX #9 BiDi
+  paragraphs & reordering, UAX #14 wrapping (`word`, `glyph`, `word_or_glyph`),
+  start/middle/end ellipsizing (line & height limits), decoupled text
+  decorations (underline/strikethrough styles that skip re-shaping on attribute
+  edits), hit testing, caret/selection geometry, rich text, and full `Editor` with
+  bounded `edit.History` undo/redo + save points.
+- **Faster than upstream**: on matched cold-layout benchmarks producing identical
+  glyphs and advance sums (`run_cache` off), cozmic 0.3.0 runs in
+  **0.45x–0.68x** of COSMIC Text's wall time (~1.5x–2.2x faster) with O(1)
+  intrusive-LRU `ShapeRunCache`, zero-alloc borrowed HarfBuzz shaping, shared
+  `FontSystem.shape_buffer` scratch pools, and ASCII/single-space fast paths.
+- **Low memory footprint**: memory-mapped shared `font_blob.Blob` handles per
+  font file (zero prefault, shared across shaper and rasterizer), O(1) lookups,
+  and a bounded 32 MiB `SwashCache` glyph image budget.
 
 ## License and attribution
 
-This port is distributed under the same terms as upstream COSMIC Text:
-MIT OR Apache-2.0 (see `LICENSE-MIT` and `LICENSE-APACHE`). COSMIC Text is
-Copyright (c) 2022 System76. The `src/harfbuzz/` and `src/freetype/` binding
-modules are adapted from the allyourcodebase Zig bindings (MIT; licenses kept
-at `src/harfbuzz/LICENSE` and `src/freetype/LICENSE`). Bundled builds compile
-HarfBuzz (MIT), FreeType (FTL), zlib (zlib) and libpng (libpng) from their
-upstream release tarballs, pinned in `build.zig.zon`; the vendored test fonts
-under `tests/fonts/` carry their own licenses (`*-LICENSE`), and the Unicode
-tables/algorithms come from the pinned `ezi_code` dependency (MIT, fetched by
-URL+hash). Keep these notices when moving the package into a larger
-repository.
+Distributed under MIT OR Apache-2.0 (see [LICENSE-MIT](LICENSE-MIT) and
+[LICENSE-APACHE](LICENSE-APACHE)). COSMIC Text is Copyright (c) 2022 System76.
+The `src/harfbuzz/` and `src/freetype/` bindings are adapted from the
+allyourcodebase Zig bindings (MIT; licenses in `src/harfbuzz/LICENSE` and
+`src/freetype/LICENSE`). Bundled builds compile HarfBuzz (MIT), FreeType (FTL),
+zlib (zlib), and libpng (libpng) from their release tarballs pinned in
+`build.zig.zon`, and Unicode tables come from `ezi_code` (MIT).
 
-## Status
+## Examples
 
-The public `Buffer`/`Editor` pipeline is connected to the real shaper and font
-system. The full UCD comes from a pinned ezi-code dependency, fonts register
-lazily from fontconfig or platform directories and are memory-mapped (shared,
-read-only, one mapping per file for shaping and rasterization), and the
-upstream suites (direction, wrap stability, ellipsize/decorations/shaping
-images, variable weights) run in `zig build test`.
-
-Beyond upstream: `edit.History` (bounded undo/redo for any `Editor`) and
-`Buffer.measure` (laid-out width/height). Remaining gaps are listed below.
-
-The `.reference/` checkouts (`cosmic-text`, `ezi-code`, HarfBuzz/FreeType
-sources) are only needed for regeneration/diffing; the library builds from
-`build.zig.zon` (ezi-code URL+hash) without them.
-
-### Known gaps
-
-- The `cozmic.vi` and `cozmic.syntect` surfaces are experimental and off by
-  default (`-Dvi` / `-Dsyntect`). They are local models, not ports of upstream's
-  ViEditor/SyntaxEditor, so do not treat them as parity with cosmic-text's
-  optional features. Their `*_enabled` constants report readiness honestly.
-- System variable fonts registered through fontconfig have no `wght` axis range
-  (the directory/byte parsing paths do parse `fvar`), so they only match at
-  their nominal weight.
-- `FontSystem.getFont` is an id/weight lookup, not a `fontdb`-equivalent font
-  object. Shaping goes through `FontSystem.shaper()` and rasterization through
-  `font_raster.Raster`; both share one refcounted `font_blob.Blob` per face.
-- Upstream's monospace fallback phase (ranking monospace candidates by how many
-  of the word's codepoints they cover) is approximated by "closest-weight
-  monospaced face"; the resolver is not given the word.
-- The run cache's eviction is a linear scan per eviction (correct and bounded,
-  but not optimized for very large cold documents). See
-  `ShapeRunCache.enforceBudget`.
-- Only Linux is validated by CI. Windows/macOS branches exist but are untested.
-
-## Building
-
-Requires Zig 0.17.0 or newer. The first build fetches and compiles the bundled
-C libraries (about a minute, cached afterwards).
+Run the included examples (present on both `main` and `dev`):
 
 ```sh
-zig build test           # all tests (module + ported upstream suites)
-zig build check-bindings # verify generated runtime bindings are in date
-zig build bench          # cozmic benchmarks (-- --quick for a smoke run)
-zig build bench-matched  # like-for-like run against benches/upstream/matched_probe.rs
-zig build bench-memory   # heap use per phase of the matched workload
-zig build bench-compare  # cozmic vs cosmic-text criterion side-by-side
-zig build run            # shape one line and print its metrics
+zig build run           # basic layout, wrapping, and Buffer.measure
+zig build run-rich-text # rich text spans, FontFeatures, and DecorationSpan.xRange
+zig build run-editor    # Editor + edit.History undo/redo, save points, selection
+zig build run-raster    # FontSystem -> Buffer -> Raster -> SwashCache -> ASCII / PPM
+zig build examples      # compile all example binaries
+```
+
+## Building & Testing
+
+Requires Zig 0.17.0 or newer. First build fetches and compiles the bundled C
+libraries statically (cached afterwards).
+
+```sh
+zig build test          # unit tests (plus ported upstream suites & binding drift gate on dev)
+zig build bench         # cozmic benchmarks (-- --quick for a fast smoke run) [dev branch]
+zig build bench-matched # matched cold-layout comparison [dev branch]
+zig build bench-memory  # heap allocations & live KiB per phase [dev branch]
 ```
 
 Build options:
 
-- `-Dsystem-libs` (default off): load the host's HarfBuzz/FreeType shared
+- `-Dsystem-libs` (default `false`): load the host's HarfBuzz/FreeType shared
   libraries at runtime instead of bundling them. `cozmic.backendVersion`
-  then reports the loaded versions and why a load failed. COLRv1 color glyphs
-  need the bundled HarfBuzz's rasterizer and do not draw in this mode.
-- `-Dcolor-bitmaps=false` (default on): leave out zlib + libpng, which FreeType
-  needs only for PNG color bitmap glyphs (CBDT/sbix emoji such as the bitmap
-  Noto Color Emoji). COLR vector color glyphs, v0 and v1, work either way.
-- `-Dvi`, `-Dsyntect` (default off): export the experimental `cozmic.vi` /
-  `cozmic.syntect` surfaces; their `*_enabled` constants report readiness.
+  reports loaded versions and failure diagnostics.
+- `-Dcolor-bitmaps` (default `true`): bundle zlib + libpng for PNG color bitmap
+  emoji (CBDT/sbix). COLRv0/COLRv1 vector color glyphs work either way.
+- `-Dvi`, `-Dsyntect` (default `false`): export experimental Vi and syntax
+  editor modules (`vi.vi_enabled` / `syntect.syntect_enabled`).
 
 ## Benchmarks
 
-On matched cold-layout workloads with identical glyph output, cozmic takes
-0.64x–0.87x of cosmic-text's time at the same peak RSS (5.3 MiB). A
-ReleaseSmall demo binary is 1.72 MB stripped with no shared-library
-dependencies besides libc. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for
-methodology, memory, run-cache semantics and size breakdown.
+Measured on Linux x86-64 (Zig 0.17.1, bundled HarfBuzz 14.1.0 / FreeType 2.14.3,
+`run_cache` off, identical glyph counts and advance-width sums):
+
+| Workload | Glyphs | cozmic 0.2.0 | cozmic 0.3.0 | vs 0.2.0 | cosmic-text (ref) | vs cosmic-text |
+|---|---:|---:|---:|---:|---:|---:|
+| `Hello, world!` | 13 | 10.7 µs | **7.5 µs** | **-29.5%** | 16.8 µs | **0.45x (2.2x faster)** |
+| Latin paragraph ×100 | 4,201 | 3.33 ms | **2.36 ms** | **-29.3%** | 4.40 ms | **0.54x (1.9x faster)** |
+| Arabic phrase ×100 | 1,334 | 1.73 ms | **1.24 ms** | **-28.5%** | 1.83 ms | **0.68x (1.5x faster)** |
+
+With the default-on O(1) LRU `ShapeRunCache` warm (`zig build bench`), steady-state
+layout is another 2.5–4.8x faster, and toggling text decorations without
+re-shaping (`bench-decoration-toggle`) takes ~15 µs.

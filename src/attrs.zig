@@ -473,6 +473,10 @@ pub const Metrics = struct {
     pub fn isValid(self: Metrics) bool {
         return isFinitePositive(self.font_size) and isFinitePositive(self.line_height);
     }
+
+    pub fn format(self: Metrics, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("Metrics({d}px / {d}px)", .{ self.font_size, self.line_height });
+    }
 };
 
 /// True when `v` is neither NaN/infinite nor `<= 0`.
@@ -561,6 +565,11 @@ pub const FeatureTag = struct {
         return std.mem.eql(u8, &self.bytes, &other.bytes);
     }
 
+    /// Lexicographic ordering of the 4-byte OpenType tag (`Ord` parity, `ffd05dd`).
+    pub fn order(self: FeatureTag, other: FeatureTag) std.math.Order {
+        return std.mem.order(u8, &self.bytes, &other.bytes);
+    }
+
     /// Feed the tag bytes into `hasher`.
     pub fn hash(self: FeatureTag, hasher: *std.hash.Wyhash) void {
         hasher.update(&self.bytes);
@@ -586,14 +595,12 @@ pub const Feature = struct {
     }
 };
 
-/// An ordered list of OpenType feature settings.
-///
-/// Mirrors the Rust type: `set()` appends (it does not deduplicate), and
-/// `enable()`/`disable()` append a value of 1/0 respectively.
+/// A canonically sorted, deduplicated list of OpenType feature settings
+/// (upstream `ffd05dd`).
 pub const FontFeatures = struct {
     /// Allocator backing the feature list.
     allocator: std.mem.Allocator,
-    /// Feature settings in insertion order.
+    /// Feature settings kept sorted by `FeatureTag` with unique tags.
     features: std.ArrayList(Feature) = .empty,
 
     /// Create an empty feature list.
@@ -619,14 +626,33 @@ pub const FontFeatures = struct {
         return self.features.items.len;
     }
 
+    /// Borrow all feature settings in canonical tag order.
+    pub fn slice(self: *const FontFeatures) []const Feature {
+        return self.features.items;
+    }
+
     /// Get the setting at `index`. The caller must ensure it is in bounds.
     pub fn get(self: *const FontFeatures, index: usize) Feature {
         return self.features.items[index];
     }
 
-    /// Append a `(tag, value)` setting. Returns `self` for chaining.
+    /// Set a `(tag, value)` entry, maintaining canonical tag order and
+    /// replacing any existing value for `tag`. Returns `self` for chaining.
     pub fn set(self: *FontFeatures, tag: FeatureTag, value: u32) !*FontFeatures {
-        try self.features.append(self.allocator, .{ .tag = tag, .value = value });
+        var lo: usize = 0;
+        var hi: usize = self.features.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            switch (self.features.items[mid].tag.order(tag)) {
+                .eq => {
+                    self.features.items[mid].value = value;
+                    return self;
+                },
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+            }
+        }
+        try self.features.insert(self.allocator, lo, .{ .tag = tag, .value = value });
         return self;
     }
 
@@ -979,12 +1005,14 @@ pub const Attrs = struct {
 
     /// Check if this set of attributes can be shaped together with another.
     ///
-    /// Only family, stretch, style, and weight matter for shaping.
+    /// Family, stretch, style, weight, and font_features all affect shaping
+    /// (upstream `6171673`).
     pub fn compatible(self: *const Attrs, other: *const Attrs) bool {
         return self.family.eql(other.family) and
             self.stretch.eql(other.stretch) and
             self.style.eql(other.style) and
-            self.weight.eql(other.weight);
+            self.weight.eql(other.weight) and
+            self.font_features.eql(&other.font_features);
     }
 
     /// Value equality over every field, including decorations and features.
@@ -1204,6 +1232,13 @@ pub const AttrsOwned = struct {
 
     /// Value equality over every field.
     pub fn eql(self: *const AttrsOwned, other: *const AttrsOwned) bool {
+        return self.eqShapeAttrs(other) and
+            self.text_decoration.eql(other.text_decoration);
+    }
+
+    /// Equal in every attribute that affects shaping (all fields except
+    /// `text_decoration`, which is resolved at layout time; upstream `#511`).
+    pub fn eqShapeAttrs(self: *const AttrsOwned, other: *const AttrsOwned) bool {
         return opt_color_eql(self.color_opt, other.color_opt) and
             self.family_owned.eql(&other.family_owned) and
             self.stretch.eql(other.stretch) and
@@ -1213,8 +1248,7 @@ pub const AttrsOwned = struct {
             self.cache_key_flags.eql(other.cache_key_flags) and
             opt_cache_metrics_eql(self.metrics_opt, other.metrics_opt) and
             opt_letter_spacing_eql(self.letter_spacing_opt, other.letter_spacing_opt) and
-            self.font_features.eql(&other.font_features) and
-            self.text_decoration.eql(other.text_decoration);
+            self.font_features.eql(&other.font_features);
     }
 
     /// Feed every field into `hasher`.
@@ -1558,6 +1592,52 @@ pub const AttrsList = struct {
         }
         return true;
     }
+
+    /// True if `self` and `other` agree on every attribute that affects shaping
+    /// (defaults and all spans that differ from defaults in shaping attributes;
+    /// ignores `text_decoration`, upstream `#511`).
+    pub fn eqShapeAttrs(self: *const AttrsList, other: *const AttrsList) bool {
+        if (!self.default_attrs.eqShapeAttrs(&other.default_attrs)) return false;
+        var ia: usize = 0;
+        var ib: usize = 0;
+        while (true) {
+            while (ia < self.spans.items.len and
+                self.spans.items[ia].attrs.eqShapeAttrs(&self.default_attrs))
+            {
+                ia += 1;
+            }
+            while (ib < other.spans.items.len and
+                other.spans.items[ib].attrs.eqShapeAttrs(&other.default_attrs))
+            {
+                ib += 1;
+            }
+            const a_done = ia >= self.spans.items.len;
+            const b_done = ib >= other.spans.items.len;
+            if (a_done and b_done) return true;
+            if (a_done or b_done) return false;
+            const sa = &self.spans.items[ia];
+            const sb = &other.spans.items[ib];
+            if (sa.start != sb.start or sa.end != sb.end or !sa.attrs.eqShapeAttrs(&sb.attrs)) {
+                return false;
+            }
+            ia += 1;
+            ib += 1;
+        }
+    }
+
+    /// True if any byte inside `[start, end)` is not covered by an explicit
+    /// span (and therefore falls back to `default_attrs`; upstream `ae81b6e`).
+    pub fn hasGap(self: *const AttrsList, start: usize, end: usize) bool {
+        if (start >= end) return false;
+        var covered = start;
+        for (self.spans.items) |*sp| {
+            if (sp.end <= covered) continue;
+            if (sp.start > covered) return true;
+            covered = @max(covered, sp.end);
+            if (covered >= end) return false;
+        }
+        return covered < end;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -1612,24 +1692,24 @@ test "feature enable and disable" {
     try t.expect(features.get(0).tag.eql(FeatureTag.kerning));
     try t.expectEqual(@as(u32, 1), features.get(0).value);
 
-    // Disabling appends a second setting (mirrors the Rust push semantics).
+    // Disabling overwrites the existing entry for the same tag (upstream ffd05dd).
     _ = try features.disable(FeatureTag.kerning);
-    try t.expectEqual(@as(usize, 2), features.count());
-    try t.expectEqual(@as(u32, 0), features.get(1).value);
+    try t.expectEqual(@as(usize, 1), features.count());
+    try t.expectEqual(@as(u32, 0), features.get(0).value);
 
     _ = try features.set(FeatureTag.stylistic_set_1, 2);
-    try t.expectEqual(@as(u32, 2), features.get(2).value);
+    try t.expectEqual(@as(usize, 2), features.count());
+    try t.expectEqual(@as(u32, 2), features.get(1).value);
 
     try t.expect(FeatureTag.kerning.eql(FeatureTag.new("kern")));
     try t.expect(!FeatureTag.kerning.eql(FeatureTag.standard_ligatures));
     try t.expectEqualStrings("liga", FeatureTag.standard_ligatures.as_bytes());
 
-    // Equal lists compare and hash equally.
+    // Equal lists compare and hash equally regardless of insertion order.
     var other = FontFeatures.init(alloc);
     defer other.deinit();
-    _ = try other.enable(FeatureTag.kerning);
-    _ = try other.disable(FeatureTag.kerning);
     _ = try other.set(FeatureTag.stylistic_set_1, 2);
+    _ = try other.disable(FeatureTag.kerning);
     try t.expect(features.eql(&other));
     var h1 = std.hash.Wyhash.init(0);
     features.hash(&h1);
@@ -1637,13 +1717,13 @@ test "feature enable and disable" {
     other.hash(&h2);
     try t.expectEqual(h1.final(), h2.final());
 
-    // Order matters.
-    var reordered = FontFeatures.init(alloc);
-    defer reordered.deinit();
-    _ = try reordered.disable(FeatureTag.kerning);
-    _ = try reordered.enable(FeatureTag.kerning);
-    _ = try reordered.set(FeatureTag.stylistic_set_1, 2);
-    try t.expect(!features.eql(&reordered));
+    // Different final value for the same tag compares unequal.
+    var different = FontFeatures.init(alloc);
+    defer different.deinit();
+    _ = try different.disable(FeatureTag.kerning);
+    _ = try different.enable(FeatureTag.kerning);
+    _ = try different.set(FeatureTag.stylistic_set_1, 2);
+    try t.expect(!features.eql(&different));
 }
 
 test "attrs builder and compatible" {

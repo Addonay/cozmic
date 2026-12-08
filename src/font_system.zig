@@ -159,6 +159,8 @@ pub const FontDb = struct {
     mono_family: []u8,
     sans_family: []u8,
     serif_family: []u8,
+    cursive_family: []u8,
+    fantasy_family: []u8,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) std.mem.Allocator.Error!FontDb {
@@ -168,11 +170,17 @@ pub const FontDb = struct {
         errdefer allocator.free(sans);
         const serif = try allocator.dupe(u8, DEFAULT_SERIF_FAMILY);
         errdefer allocator.free(serif);
+        const cursive = try allocator.dupe(u8, DEFAULT_SANS_FAMILY);
+        errdefer allocator.free(cursive);
+        const fantasy = try allocator.dupe(u8, DEFAULT_SANS_FAMILY);
+        errdefer allocator.free(fantasy);
         return .{
             .faces = .empty,
             .mono_family = mono,
             .sans_family = sans,
             .serif_family = serif,
+            .cursive_family = cursive,
+            .fantasy_family = fantasy,
             .allocator = allocator,
         };
     }
@@ -188,6 +196,8 @@ pub const FontDb = struct {
         self.allocator.free(self.mono_family);
         self.allocator.free(self.sans_family);
         self.allocator.free(self.serif_family);
+        self.allocator.free(self.cursive_family);
+        self.allocator.free(self.fantasy_family);
         self.* = undefined;
     }
 
@@ -207,6 +217,18 @@ pub const FontDb = struct {
         const duped = try self.allocator.dupe(u8, name);
         self.allocator.free(self.serif_family);
         self.serif_family = duped;
+    }
+
+    pub fn setCursiveFamily(self: *FontDb, name: []const u8) std.mem.Allocator.Error!void {
+        const duped = try self.allocator.dupe(u8, name);
+        self.allocator.free(self.cursive_family);
+        self.cursive_family = duped;
+    }
+
+    pub fn setFantasyFamily(self: *FontDb, name: []const u8) std.mem.Allocator.Error!void {
+        const duped = try self.allocator.dupe(u8, name);
+        self.allocator.free(self.fantasy_family);
+        self.fantasy_family = duped;
     }
 
     pub fn addFace(
@@ -253,6 +275,9 @@ pub const FontDb = struct {
     }
 
     pub fn face(self: *const FontDb, id: FontId) ?*const FaceInfo {
+        if (id < self.faces.items.len and self.faces.items[id].id == id) {
+            return &self.faces.items[id];
+        }
         for (self.faces.items) |*f| {
             if (f.id == id) return f;
         }
@@ -374,7 +399,7 @@ pub const FontDb = struct {
                 break;
             };
             const entry = entry_opt orelse break;
-            if (entry.kind != .file) continue;
+            if (entry.kind != .file and entry.kind != .sym_link) continue;
             if (!hasFontExtension(entry.basename)) continue;
             stats.files_seen += 1;
             const full = std.fs.path.join(self.allocator, &.{ dir_path, entry.path }) catch {
@@ -397,17 +422,14 @@ pub const FontDb = struct {
             .monospace => self.mono_family,
             .sans_serif => self.sans_family,
             .serif => self.serif_family,
-            .cursive => self.sans_family,
-            .fantasy => self.sans_family,
+            .cursive => self.cursive_family,
+            .fantasy => self.fantasy_family,
         };
     }
 
     pub fn faceContainsFamily(self: *const FontDb, id: FontId, name: []const u8) bool {
         const f = self.face(id) orelse return false;
-        for (f.families) |fam| {
-            if (std.mem.eql(u8, fam, name)) return true;
-        }
-        return false;
+        return faceHasFamily(f, name);
     }
 
     /// Set a face's variable `wght` range explicitly.
@@ -427,7 +449,7 @@ pub const FontDb = struct {
 
     fn faceHasFamily(f: *const FaceInfo, name: []const u8) bool {
         for (f.families) |fam| {
-            if (std.mem.eql(u8, fam, name)) return true;
+            if (std.ascii.eqlIgnoreCase(fam, name)) return true;
         }
         return false;
     }
@@ -687,6 +709,36 @@ pub const MatchContext = struct {
             a.stretch == b.stretch and
             a.style == b.style and
             std.mem.eql(u8, a.family_name, b.family_name);
+    }
+};
+
+/// Zero-allocation borrowed-key adapter for `matches_cache.getAdapted`.
+const BorrowedMatchAdapter = struct {
+    pub fn hash(_: @This(), attrs: AttrsForMatch) u64 {
+        const name: []const u8 = switch (attrs.family) {
+            .name => |n| n,
+            else => "",
+        };
+        const stretch_num: u16 = attrs.stretch.toNumber();
+        const style_b: u8 = @backingInt(attrs.style);
+        var h = std.hash.Wyhash.init(0);
+        h.update(&[_]u8{@backingInt(std.meta.activeTag(attrs.family))});
+        h.update(std.mem.asBytes(&attrs.weight));
+        h.update(std.mem.asBytes(&stretch_num));
+        h.update(&[_]u8{style_b});
+        h.update(name);
+        return h.final();
+    }
+    pub fn eql(_: @This(), attrs: AttrsForMatch, stored: FontMatchAttrs) bool {
+        const name: []const u8 = switch (attrs.family) {
+            .name => |n| n,
+            else => "",
+        };
+        return std.meta.activeTag(attrs.family) == stored.family_tag and
+            attrs.weight == stored.weight and
+            attrs.stretch.toNumber() == stored.stretch and
+            @backingInt(attrs.style) == stored.style and
+            std.mem.eql(u8, name, stored.family_name);
     }
 };
 
@@ -1038,8 +1090,21 @@ const ShaperResolver = struct {
     /// closest weight. OOM is degraded to "no match" (see `matchesFor`).
     fn fontFor(ctx: *anyopaque, query: shape_mod.FontQuery) ?FontId {
         const self: *FontSystem = @ptrCast(@alignCast(ctx));
+        if (self.last_primary) |cached| {
+            if (cached.matches(query)) {
+                if (cached.font) |id| {
+                    if (self.canUseFontSource(id)) return id;
+                } else {
+                    return null;
+                }
+            }
+        }
         const matches = matchesFor(self, query) orelse return null;
-        return effectivePrimary(self, query, query.script, matches);
+        const resolved = effectivePrimary(self, query, query.script, matches);
+        if (query.family_name.len <= FontSystem.PrimaryCacheEntry.MAX_NAME) {
+            self.last_primary = FontSystem.PrimaryCacheEntry.from(query, resolved);
+        }
+        return resolved;
     }
 
     /// The named-family primary, or else the first fallback candidate for
@@ -1126,15 +1191,17 @@ const ShaperResolver = struct {
     ) Candidates {
         var list: Candidates = .{ .primary = primary };
 
+        const forbidden = fallback.platformForbiddenFallback();
         const family_lists = [_][]const []const u8{
-            if (fallbackScript(script)) |fs| fallback.scriptFallbackUnix(fs, self.locale) else &.{},
-            fallback.PLATFORM_COMMON_FALLBACK,
+            if (fallbackScript(script)) |fs| fallback.platformScriptFallback(fs, self.locale) else &.{},
+            fallback.platformCommonFallback(),
         };
         for (family_lists) |families| {
             for (families) |family_name| {
                 for (matches) |m| {
                     if (!weightMatches(m) or !self.canUseFontSource(m.id)) continue;
                     const face = self.db.face(m.id) orelse continue;
+                    if (isForbiddenFace(face, forbidden)) continue;
                     if (!FontDb.faceHasFamily(face, family_name)) continue;
                     list.offer(m.id);
                     break;
@@ -1142,9 +1209,22 @@ const ShaperResolver = struct {
             }
         }
         for (matches) |m| {
-            if (self.canUseFontSource(m.id)) list.offer(m.id);
+            if (!self.canUseFontSource(m.id)) continue;
+            if (forbidden.len > 0) {
+                if (self.db.face(m.id)) |face| {
+                    if (isForbiddenFace(face, forbidden)) continue;
+                }
+            }
+            list.offer(m.id);
         }
         return list;
+    }
+
+    fn isForbiddenFace(face: *const FaceInfo, forbidden: []const []const u8) bool {
+        for (forbidden) |fb_name| {
+            if (FontDb.faceHasFamily(face, fb_name)) return true;
+        }
+        return false;
     }
 
     const Candidates = struct {
@@ -1176,15 +1256,55 @@ const ShaperResolver = struct {
 pub const FontSystem = struct {
     pub const MATCHES_CACHE_LIMIT: usize = 256;
 
+    const PrimaryCacheEntry = struct {
+        const MAX_NAME: usize = 64;
+        family_kind: shape_mod.FontFamilyKind,
+        name_buf: [MAX_NAME]u8 = undefined,
+        name_len: u8 = 0,
+        weight: u16,
+        stretch: u8,
+        style: u8,
+        script: shape_mod.Script,
+        font: ?FontId,
+
+        fn from(query: shape_mod.FontQuery, font: ?FontId) PrimaryCacheEntry {
+            var entry = PrimaryCacheEntry{
+                .family_kind = query.family_kind,
+                .name_len = @intCast(query.family_name.len),
+                .weight = query.weight,
+                .stretch = query.stretch,
+                .style = query.style,
+                .script = query.script,
+                .font = font,
+            };
+            @memcpy(entry.name_buf[0..query.family_name.len], query.family_name);
+            return entry;
+        }
+
+        fn matches(self: *const PrimaryCacheEntry, query: shape_mod.FontQuery) bool {
+            return self.family_kind == query.family_kind and
+                self.weight == query.weight and
+                self.stretch == query.stretch and
+                self.style == query.style and
+                self.script == query.script and
+                self.name_len == query.family_name.len and
+                std.mem.eql(u8, self.name_buf[0..self.name_len], query.family_name);
+        }
+    };
+
     allocator: std.mem.Allocator,
     locale: []u8,
     db: FontDb,
     font_cache: std.AutoHashMap(FontCacheKey, ?FontCacheEntry),
     matches_cache: std.HashMap(FontMatchAttrs, []FontMatchKey, MatchContext, 80),
     support_cache: std.AutoHashMap(FontId, CodepointSupport),
-    monospace_ids: std.ArrayList(FontId),
-    /// Scratch buffer for shaping/layout (mirrors `shape_buffer` role).
-    shape_scratch: std.ArrayList(u8),
+    monospace_ids: std.AutoHashMapUnmanaged(FontId, void) = .empty,
+    /// Single-slot hot cache for `ShaperResolver.fontFor` to avoid repeated
+    /// Wyhash + HashMap lookups across consecutive words with identical attrs.
+    last_primary: ?PrimaryCacheEntry = null,
+    /// Shared reusable scratch buffer for shaping/layout (mirrors cosmic-text
+    /// `FontSystem::shape_buffer`). Owned strictly by `self.allocator`.
+    shape_buffer: shape_mod.ShapeBuffer = shape_mod.ShapeBuffer.init(),
     /// Scratch buffer for monospace fallback iteration
     /// (mirrors `monospace_fallbacks_buffer` role).
     mono_scratch: std.ArrayList(FontId),
@@ -1224,7 +1344,7 @@ pub const FontSystem = struct {
             .matches_cache = std.HashMap(FontMatchAttrs, []FontMatchKey, MatchContext, 80).init(allocator),
             .support_cache = std.AutoHashMap(FontId, CodepointSupport).init(allocator),
             .monospace_ids = .empty,
-            .shape_scratch = .empty,
+            .shape_buffer = shape_mod.ShapeBuffer.initWithAllocator(allocator),
             .mono_scratch = .empty,
         };
         // `self` now owns db/locale; only `self.deinit` may clean up.
@@ -1258,7 +1378,7 @@ pub const FontSystem = struct {
         }
         self.support_cache.deinit();
         self.monospace_ids.deinit(self.allocator);
-        self.shape_scratch.deinit(self.allocator);
+        self.shape_buffer.deinit(self.allocator);
         self.mono_scratch.deinit(self.allocator);
         if (self.shaper_backend) |*b| b.deinit();
         self.font_ids.deinit(self.allocator);
@@ -1269,6 +1389,11 @@ pub const FontSystem = struct {
 
     pub fn getLocale(self: *const FontSystem) []const u8 {
         return self.locale;
+    }
+
+    /// Read-only access to the font database.
+    pub fn getDb(self: *const FontSystem) *const FontDb {
+        return &self.db;
     }
 
     /// Mutable db access clears the match cache (mirrors `db_mut`).
@@ -1291,10 +1416,26 @@ pub const FontSystem = struct {
 
     /// Registers every face in an in-memory font file for both matching and
     /// shaping, and returns how many there were (GPUI `TextSystem::add_fonts`).
-    /// The bytes are copied. A face that fails to parse is skipped; a file with
-    /// no usable face is `error.InvalidFont`.
+    /// The bytes are copied once into a shared `font_blob.Blob` across all faces
+    /// in a collection. A face that fails to parse is skipped; a file with no
+    /// usable face is `error.InvalidFont`.
     pub fn addFontBytes(self: *FontSystem, bytes: []const u8) (std.mem.Allocator.Error || error{ InvalidFont, LibraryUnavailable, MissingSymbol })!u32 {
         const count = font_parse.fontsInCollection(bytes);
+        if (count == 0) return error.InvalidFont;
+        const blob = try font_blob.Blob.copy(self.allocator, bytes);
+        defer blob.release();
+
+        const before_db = self.db.faces.items.len;
+        errdefer {
+            while (self.db.faces.items.len > before_db) {
+                const removed = self.db.faces.pop().?;
+                self.db.allocator.free(removed.path);
+                for (removed.families) |fam| self.db.allocator.free(fam);
+                self.db.allocator.free(removed.families);
+                self.db.allocator.free(removed.post_script_name);
+            }
+        }
+
         var added: u32 = 0;
         var index: u32 = 0;
         while (index < count) : (index += 1) {
@@ -1303,11 +1444,33 @@ pub const FontSystem = struct {
                 else => continue,
             };
             const info = self.db.face(id).?;
-            try self.addFontData(id, bytes, index, info.style != .normal, null);
+            try self.addFontBlob(id, blob, index, info.style != .normal, null);
             added += 1;
         }
         if (added == 0) return error.InvalidFont;
+        try self.rebuildMonospaceIds();
+        self.clearMatchesCache();
         return added;
+    }
+
+    fn addFontBlob(
+        self: *FontSystem,
+        id: FontId,
+        blob: *font_blob.Blob,
+        index: u32,
+        italic_or_oblique: bool,
+        monospace_em_width: ?f32,
+    ) (std.mem.Allocator.Error || error{ InvalidFont, LibraryUnavailable, MissingSymbol })!void {
+        const needs_slot = try self.reserveFontId(id);
+        if (self.shaper_backend == null) {
+            var backend = try shape_hb.Backend.init(self.allocator);
+            errdefer backend.deinit();
+            try backend.addFontBlob(id, blob, index, italic_or_oblique, monospace_em_width);
+            self.shaper_backend = backend;
+        } else {
+            try self.shaper_backend.?.addFontBlob(id, blob, index, italic_or_oblique, monospace_em_width);
+        }
+        if (needs_slot) self.font_ids.appendAssumeCapacity(id);
     }
 
     /// Register font bytes with the HarfBuzz shaping backend under `id`
@@ -1480,6 +1643,7 @@ pub const FontSystem = struct {
     /// shaped-run cache is handled separately by the shaper backend's own
     /// generation (see `shape_hb.Backend.invalidateCaches`).
     pub fn clearMatchesCache(self: *FontSystem) void {
+        self.last_primary = null;
         var it = self.matches_cache.iterator();
         while (it.next()) |entry| {
             var key = entry.key_ptr;
@@ -1487,7 +1651,13 @@ pub const FontSystem = struct {
             self.allocator.free(entry.value_ptr.*);
         }
         self.matches_cache.clearRetainingCapacity();
-        if (self.support_cache.count() != 0) self.support_cache.clearRetainingCapacity();
+        if (self.support_cache.count() != 0) {
+            var sit = self.support_cache.iterator();
+            while (sit.next()) |entry| {
+                entry.value_ptr.deinit(self.allocator);
+            }
+            self.support_cache.clearRetainingCapacity();
+        }
     }
 
     pub fn matchesCacheSize(self: *const FontSystem) usize {
@@ -1498,18 +1668,13 @@ pub const FontSystem = struct {
         self.monospace_ids.clearRetainingCapacity();
         for (self.db.faces.items) |*f| {
             if (f.monospaced and !isEmojiPostScript(f.post_script_name)) {
-                try self.monospace_ids.append(self.allocator, f.id);
+                try self.monospace_ids.put(self.allocator, f.id, {});
             }
         }
-        std.mem.sort(FontId, self.monospace_ids.items, {}, std.sort.asc(FontId));
     }
 
     pub fn isMonospace(self: *const FontSystem, id: FontId) bool {
-        for (self.monospace_ids.items) |m| {
-            if (m == id) return true;
-            if (m > id) break;
-        }
-        return false;
+        return self.monospace_ids.contains(id);
     }
 
     /// Cached face-identity lookup, keyed by `(id, weight)`.
@@ -1548,13 +1713,14 @@ pub const FontSystem = struct {
     /// copied by value for `remove`, then the copy's allocation is freed;
     /// `gop.key_ptr` is not dereferenced after `remove`.
     pub fn getFontMatches(self: *FontSystem, attrs: AttrsForMatch) std.mem.Allocator.Error![]const FontMatchKey {
+        // Fast path: zero-allocation borrowed-key hit check.
+        if (self.matches_cache.getAdapted(attrs, BorrowedMatchAdapter{})) |hit| {
+            return hit;
+        }
         if (self.matches_cache.count() >= MATCHES_CACHE_LIMIT) {
             self.clearMatchesCache();
         }
         var owned_key = try FontMatchAttrs.fromAttrs(self.allocator, attrs);
-        // If `getOrPut` itself OOMs the map keeps nothing, so free the
-        // owned key here (otherwise it leaks). After a successful
-        // `getOrPut` the key is owned by the map (miss) or redundant (hit).
         const gop = self.matches_cache.getOrPut(owned_key) catch |e| {
             owned_key.free(self.allocator);
             return e;
@@ -1633,7 +1799,8 @@ pub const FontSystem = struct {
     /// silently dropped. Fontconfig is preferred on this host; the
     /// parse-based directory scan is the fallback.
     pub fn loadSystemFonts(self: *FontSystem, io: std.Io) LoadStats {
-        return self.loadSystemFontsWithEnv(io, getenvSpan("XDG_DATA_HOME"), getenvSpan("HOME"));
+        const home = getenvSpan("HOME") orelse if (builtin.target.os.tag == .windows) getenvSpan("USERPROFILE") else null;
+        return self.loadSystemFontsWithEnv(io, getenvSpan("XDG_DATA_HOME"), home);
     }
 
     /// Env-injectable variant for tests/embedders: `xdg_data_home`/`home`
@@ -1697,9 +1864,6 @@ pub const FontSystem = struct {
         }
 
         // (3) Directory-scan fallback when nothing has been registered yet.
-        // `faces.len` (enumeration) is deliberately not consulted: fontconfig
-        // can enumerate faces that all fail to register (path vanished, OOM),
-        // and skipping the scan then would leave the database empty.
         if (stats.faces_added == 0) {
             const dirs = resolveSystemFontDirs(self.allocator, platform, env) catch {
                 stats.file_errors += 1;
@@ -1749,6 +1913,11 @@ pub const FontSystem = struct {
             stats.file_errors += 1;
             return;
         };
+        if (face.variable_wght_min) |wmin| {
+            if (face.variable_wght_max) |wmax| {
+                _ = self.db.setVariableWghtRange(id, wmin, wmax);
+            }
+        }
         self.addFontSource(id, face.path, face.index, style != .normal, face.monospaced, null) catch {
             stats.file_errors += 1;
             return;
@@ -1774,8 +1943,9 @@ pub const FontSystem = struct {
     /// when a face is first shaped. Test/embedder scale only.
     pub fn loadFontsDir(self: *FontSystem, io: std.Io, dir_path: []const u8) LoadStats {
         var stats = LoadStats{};
+        const before = self.db.faces.items.len;
         self.db.loadFontsDir(io, dir_path, &stats);
-        for (self.db.faces.items) |*f| {
+        for (self.db.faces.items[before..]) |*f| {
             self.addFontSource(f.id, f.path, f.index, f.style != .normal, f.monospaced, null) catch {
                 stats.file_errors += 1;
                 continue;
@@ -1816,7 +1986,7 @@ pub const FontSystem = struct {
                 break;
             };
             const entry = entry_opt orelse break;
-            if (entry.kind != .file) continue;
+            if (entry.kind != .file and entry.kind != .sym_link) continue;
             if (!hasFontExtension(entry.basename)) continue;
             stats.files_seen += 1;
             self.addScannedFile(io, dir_path, entry.path, stats);
@@ -1839,16 +2009,12 @@ pub const FontSystem = struct {
             return;
         };
         defer self.allocator.free(full);
-        const bytes = std.Io.Dir.cwd().readFileAlloc(
-            io,
-            full,
-            self.allocator,
-            .limited(MAX_FONT_BYTES),
-        ) catch {
+        var map = FontDb.mapFontFile(io, full) catch {
             stats.file_errors += 1;
             return;
         };
-        defer self.allocator.free(bytes);
+        defer map.destroy(io);
+        const bytes: []const u8 = map.memory;
         const count = font_parse.fontsInCollection(bytes);
         if (count == 0) {
             stats.file_errors += 1;
@@ -1880,8 +2046,6 @@ fn hasFontExtension(basename: []const u8) bool {
     if (std.ascii.eqlIgnoreCase(ext, ".otf")) return true;
     if (std.ascii.eqlIgnoreCase(ext, ".ttc")) return true;
     if (std.ascii.eqlIgnoreCase(ext, ".otc")) return true;
-    if (std.ascii.eqlIgnoreCase(ext, ".woff")) return true;
-    if (std.ascii.eqlIgnoreCase(ext, ".woff2")) return true;
     return false;
 }
 
@@ -2793,12 +2957,13 @@ test "lazy mono registration keeps parsed monospaced metadata" {
     try t.expect(fs.isMonospace(id));
     try t.expectEqual(@as(usize, 0), fs.loadedFontCount());
 
-    // After the lazy read the flag is still there; the space advance stays
-    // unknown (`null`) because the caller did not supply one.
+    // After the lazy read the flag is still there and `monospace_width` is
+    // populated from the face's space advance in EM units so `match_mono_width`
+    // scaling works identically to eager faces.
     const adapter = fs.shaper() orelse return error.FontFixtureLoadFailed;
     const metrics = adapter.fontMetrics(id);
     try t.expect(metrics.monospaced);
-    try t.expect(metrics.monospace_width == null);
+    try t.expect(metrics.monospace_width != null and metrics.monospace_width.? > 0);
     try t.expectEqual(@as(usize, 1), fs.loadedFontCount());
 }
 

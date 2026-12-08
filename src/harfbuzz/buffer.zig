@@ -31,6 +31,12 @@ pub const Buffer = struct {
         c.hb_buffer_reset(self.handle);
     }
 
+    /// Clears buffer contents and segment properties while keeping its backing
+    /// allocation and unicode callbacks intact.
+    pub fn clearContents(self: Buffer) void {
+        c.hb_buffer_clear_contents(self.handle);
+    }
+
     /// Returns the number of items in the buffer.
     pub fn getLength(self: Buffer) u32 {
         return c.hb_buffer_get_length(self.handle);

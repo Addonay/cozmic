@@ -160,11 +160,24 @@ pub const Painter = struct {
         if (hb_font_get_glyph_extents(font.font, glyph, &extents) == 0) return null;
         const pen_x = x_offset * SUBPIXEL_SCALE;
         const pen_y = y_offset * SUBPIXEL_SCALE;
-        // Round outward: the pen is fractional, and hb-raster clips to these.
+        // Expand horizontal bounds for italic shear before handing extents to
+        // hb-raster (which clips to these bounds before rendering).
+        if (italic_skew != 0) {
+            const top_y: f32 = @floatFromInt(extents.y_bearing);
+            const bot_y: f32 = @floatFromInt(extents.y_bearing +| extents.height);
+            const shear_top = top_y * italic_skew;
+            const shear_bot = bot_y * italic_skew;
+            const min_dx: i32 = @intFromFloat(@floor(@min(shear_top, shear_bot)));
+            const max_dx: i32 = @intFromFloat(@ceil(@max(shear_top, shear_bot)));
+            extents.x_bearing +|= min_dx;
+            extents.width +|= (max_dx -| min_dx);
+        }
+        // Round outward by 1 pixel (64 in 26.6 fixed point): the pen is
+        // fractional and hb-raster clips to these extents.
         extents.x_bearing +|= @as(i32, @intFromFloat(@floor(pen_x)));
         extents.y_bearing +|= @as(i32, @intFromFloat(@ceil(pen_y)));
-        extents.width +|= 1;
-        extents.height -|= 1;
+        extents.width +|= 64;
+        extents.height -|= 64;
 
         hb_raster_paint_set_scale_factor(paint, SUBPIXEL_SCALE, SUBPIXEL_SCALE);
         hb_raster_paint_set_transform(paint, 1, 0, italic_skew, 1, 0, 0);

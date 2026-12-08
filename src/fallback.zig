@@ -96,6 +96,7 @@ pub const Script = enum {
     bopomofo,
     braille,
     buhid,
+    canadian_aboriginal,
     chakma,
     cherokee,
     deseret,
@@ -207,24 +208,204 @@ const S_VAI: []const []const u8 = &.{"Noto Sans Vai"};
 const S_YI: []const []const u8 = &.{ "Noto Sans Yi", "Noto Sans CJK SC" };
 const S_EMPTY: []const []const u8 = &.{};
 
-/// Han unification routing, verbatim from `unix.rs`.
-/// Matches the locale exactly; anything else (including "zh-CN")
-/// falls back to Simplified Chinese.
+/// Split BCP-47 / POSIX locale tags (`"ja-JP"`, `"ja_JP.UTF-8"`, `"zh-Hant-TW"`,
+/// `"zh_HK"`) into primary language and optional second subtag (upstream `8306435`).
+const LocaleSubtags = struct {
+    lang: []const u8,
+    subtag: ?[]const u8,
+};
+
+fn splitLocaleSubtags(locale: []const u8) LocaleSubtags {
+    var it = std.mem.splitAny(u8, locale, "-_.@");
+    const lang = it.next() orelse locale;
+    const subtag = it.next();
+    return .{ .lang = lang, .subtag = subtag };
+}
+
+/// Han unification routing, verbatim from `unix.rs` (`8306435`).
+/// Matches primary language + optional region/script subtag so BCP-47 and
+/// POSIX tags like `"ja-JP"`, `"ko_KR.UTF-8"`, and `"zh-Hant"` route cleanly.
 pub fn hanUnification(locale: []const u8) []const []const u8 {
-    if (std.mem.eql(u8, locale, "ja")) return CJK_JP;
-    if (std.mem.eql(u8, locale, "ko")) return CJK_KR;
-    if (std.mem.eql(u8, locale, "zh-HK")) return CJK_HK;
-    if (std.mem.eql(u8, locale, "zh-TW")) return CJK_TC;
+    const t = splitLocaleSubtags(locale);
+    if (std.ascii.eqlIgnoreCase(t.lang, "ja")) return CJK_JP;
+    if (std.ascii.eqlIgnoreCase(t.lang, "ko")) return CJK_KR;
+    if (std.ascii.eqlIgnoreCase(t.lang, "zh")) {
+        if (t.subtag) |sub| {
+            if (std.ascii.eqlIgnoreCase(sub, "HK")) return CJK_HK;
+            if (std.ascii.eqlIgnoreCase(sub, "TW") or std.ascii.eqlIgnoreCase(sub, "Hant")) return CJK_TC;
+        }
+    }
     return CJK_SC;
 }
 
-/// Per-script fallbacks, verbatim from `unix.rs`.
 /// Platform common fallback families, verbatim from `fallback/unix.rs`.
-///
-/// Exposed so the connected `FontSystem` resolver can apply the same
-/// script-then-common phase order as `FontFallbackIter` without duplicating the
-/// table.
 pub const PLATFORM_COMMON_FALLBACK: []const []const u8 = COMMON_FALLBACK;
+
+// macOS fallback tables (verbatim from `fallback/macos.rs`).
+pub const MACOS_COMMON_FALLBACK: []const []const u8 = &.{
+    ".SF NS",
+    "Menlo",
+    "Apple Color Emoji",
+    "Geneva",
+    "Arial Unicode MS",
+};
+pub const MACOS_FORBIDDEN_FALLBACK: []const []const u8 = &.{".LastResort"};
+
+const MAC_CJK_JP: []const []const u8 = &.{"Hiragino Sans"};
+const MAC_CJK_KR: []const []const u8 = &.{"Apple SD Gothic Neo"};
+const MAC_CJK_HK: []const []const u8 = &.{"PingFang HK"};
+const MAC_CJK_TC: []const []const u8 = &.{"PingFang TC"};
+const MAC_CJK_SC: []const []const u8 = &.{"PingFang SC"};
+
+pub fn hanUnificationMacos(locale: []const u8) []const []const u8 {
+    const t = splitLocaleSubtags(locale);
+    if (std.ascii.eqlIgnoreCase(t.lang, "ja")) return MAC_CJK_JP;
+    if (std.ascii.eqlIgnoreCase(t.lang, "ko")) return MAC_CJK_KR;
+    if (std.ascii.eqlIgnoreCase(t.lang, "zh")) {
+        if (t.subtag) |sub| {
+            if (std.ascii.eqlIgnoreCase(sub, "HK")) return MAC_CJK_HK;
+            if (std.ascii.eqlIgnoreCase(sub, "TW") or std.ascii.eqlIgnoreCase(sub, "Hant")) return MAC_CJK_TC;
+        }
+    }
+    return MAC_CJK_SC;
+}
+
+pub fn scriptFallbackMacos(script: Script, locale: []const u8) []const []const u8 {
+    return switch (script) {
+        .adlam => &.{"Noto Sans Adlam"},
+        .arabic => &.{"Geeza Pro"},
+        .armenian => &.{"Noto Sans Armenian"},
+        .bengali => &.{"Bangla Sangam MN"},
+        .buhid => &.{"Noto Sans Buhid"},
+        .canadian_aboriginal => &.{"Euphemia UCAS"},
+        .chakma => &.{"Noto Sans Chakma"},
+        .devanagari => &.{"Devanagari Sangam MN"},
+        .ethiopic => &.{"Kefa"},
+        .gothic => &.{"Noto Sans Gothic"},
+        .grantha => &.{"Grantha Sangam MN"},
+        .gujarati => &.{"Gujarati Sangam MN"},
+        .gurmukhi => &.{"Gurmukhi Sangam MN"},
+        .han => hanUnificationMacos(locale),
+        .hangul => hanUnificationMacos("ko"),
+        .hanunoo => &.{"Noto Sans Hanunoo"},
+        .hebrew => &.{"Arial"},
+        .hiragana => hanUnificationMacos("ja"),
+        .javanese => &.{"Noto Sans Javanese"},
+        .kannada => &.{"Noto Sans Kannada"},
+        .katakana => hanUnificationMacos("ja"),
+        .khmer => &.{"Khmer Sangam MN"},
+        .lao => &.{"Lao Sangam MN"},
+        .malayalam => &.{"Malayalam Sangam MN"},
+        .mongolian => &.{"Noto Sans Mongolian"},
+        .myanmar => &.{"Noto Sans Myanmar"},
+        .oriya => &.{"Noto Sans Oriya"},
+        .sinhala => &.{"Sinhala Sangam MN"},
+        .syriac => &.{"Noto Sans Syriac"},
+        .tagalog => &.{"Noto Sans Tagalog"},
+        .tagbanwa => &.{"Noto Sans Tagbanwa"},
+        .tai_le => &.{"Noto Sans Tai Le"},
+        .tai_tham => &.{"Noto Sans Tai Tham"},
+        .tai_viet => &.{"Noto Sans Tai Viet"},
+        .tamil => &.{"InaiMathi"},
+        .telugu => &.{"Telugu Sangam MN"},
+        .thaana => &.{"Noto Sans Thaana"},
+        .thai => &.{"Ayuthaya"},
+        .tibetan => &.{"Kailasa"},
+        .tifinagh => &.{"Noto Sans Tifinagh"},
+        .vai => &.{"Noto Sans Vai"},
+        .yi => &.{ "Noto Sans Yi", "PingFang SC" },
+        else => S_EMPTY,
+    };
+}
+
+// Windows fallback tables (verbatim from `fallback/windows.rs`).
+pub const WINDOWS_COMMON_FALLBACK: []const []const u8 = &.{
+    "Segoe UI",
+    "Segoe UI Emoji",
+    "Segoe UI Symbol",
+    "Segoe UI Historic",
+};
+
+const WIN_CJK_JP: []const []const u8 = &.{"Yu Gothic"};
+const WIN_CJK_KR: []const []const u8 = &.{"Malgun Gothic"};
+const WIN_CJK_HK: []const []const u8 = &.{"MingLiU_HKSCS"};
+const WIN_CJK_TC: []const []const u8 = &.{"Microsoft JhengHei UI"};
+const WIN_CJK_SC: []const []const u8 = &.{"Microsoft YaHei UI"};
+
+pub fn hanUnificationWindows(locale: []const u8) []const []const u8 {
+    const t = splitLocaleSubtags(locale);
+    if (std.ascii.eqlIgnoreCase(t.lang, "ja")) return WIN_CJK_JP;
+    if (std.ascii.eqlIgnoreCase(t.lang, "ko")) return WIN_CJK_KR;
+    if (std.ascii.eqlIgnoreCase(t.lang, "zh")) {
+        if (t.subtag) |sub| {
+            if (std.ascii.eqlIgnoreCase(sub, "HK")) return WIN_CJK_HK;
+            if (std.ascii.eqlIgnoreCase(sub, "TW") or std.ascii.eqlIgnoreCase(sub, "Hant")) return WIN_CJK_TC;
+        }
+    }
+    return WIN_CJK_SC;
+}
+
+pub fn scriptFallbackWindows(script: Script, locale: []const u8) []const []const u8 {
+    return switch (script) {
+        .adlam => &.{"Ebrima"},
+        .bengali => &.{"Nirmala UI"},
+        .canadian_aboriginal => &.{"Gadugi"},
+        .chakma => &.{"Nirmala UI"},
+        .cherokee => &.{"Gadugi"},
+        .devanagari => &.{"Nirmala UI"},
+        .ethiopic => &.{"Ebrima"},
+        .gujarati => &.{"Nirmala UI"},
+        .gurmukhi => &.{"Nirmala UI"},
+        .han => hanUnificationWindows(locale),
+        .hangul => hanUnificationWindows("ko"),
+        .hiragana => hanUnificationWindows("ja"),
+        .javanese => &.{"Javanese Text"},
+        .kannada => &.{"Nirmala UI"},
+        .katakana => hanUnificationWindows("ja"),
+        .khmer => &.{"Leelawadee UI"},
+        .lao => &.{"Leelawadee UI"},
+        .malayalam => &.{"Nirmala UI"},
+        .mongolian => &.{"Mongolian Baiti"},
+        .myanmar => &.{"Myanmar Text"},
+        .oriya => &.{"Nirmala UI"},
+        .sinhala => &.{"Nirmala UI"},
+        .tamil => &.{"Nirmala UI"},
+        .telugu => &.{"Nirmala UI"},
+        .thaana => &.{"MV Boli"},
+        .thai => &.{"Leelawadee UI"},
+        .tibetan => &.{"Microsoft Himalaya"},
+        .tifinagh => &.{"Ebrima"},
+        .vai => &.{"Ebrima"},
+        .yi => &.{"Microsoft Yi Baiti"},
+        else => S_EMPTY,
+    };
+}
+
+/// Host-platform common fallback families.
+pub fn platformCommonFallback() []const []const u8 {
+    return switch (@import("builtin").target.os.tag) {
+        .macos, .ios, .tvos, .watchos, .visionos => MACOS_COMMON_FALLBACK,
+        .windows => WINDOWS_COMMON_FALLBACK,
+        else => COMMON_FALLBACK,
+    };
+}
+
+/// Host-platform forbidden fallback families.
+pub fn platformForbiddenFallback() []const []const u8 {
+    return switch (@import("builtin").target.os.tag) {
+        .macos, .ios, .tvos, .watchos, .visionos => MACOS_FORBIDDEN_FALLBACK,
+        else => S_EMPTY,
+    };
+}
+
+/// Host-platform per-script fallback families.
+pub fn platformScriptFallback(script: Script, locale: []const u8) []const []const u8 {
+    return switch (@import("builtin").target.os.tag) {
+        .macos, .ios, .tvos, .watchos, .visionos => scriptFallbackMacos(script, locale),
+        .windows => scriptFallbackWindows(script, locale),
+        else => scriptFallbackUnix(script, locale),
+    };
+}
 
 pub fn scriptFallbackUnix(script: Script, locale: []const u8) []const []const u8 {
     return switch (script) {
@@ -275,7 +456,7 @@ pub fn scriptFallbackUnix(script: Script, locale: []const u8) []const []const u8
         .tifinagh => S_TIFINAGH,
         .vai => S_VAI,
         .yi => S_YI,
-        .unknown => S_EMPTY,
+        .canadian_aboriginal, .unknown => S_EMPTY,
     };
 }
 
@@ -1009,4 +1190,24 @@ test "monospace ranks by coverage then weight, skips unloadable (C5)" {
     try t.expectEqual(@as(?FontId, 11), try it.next());
     try t.expectEqual(@as(?FontId, null), try it.next());
     try t.expect(it.end);
+}
+
+test "hanUnification matches BCP-47 and POSIX language subtags (8306435)" {
+    const t = std.testing;
+    try t.expectEqualStrings("Noto Sans CJK JP", hanUnification("ja")[0]);
+    try t.expectEqualStrings("Noto Sans CJK JP", hanUnification("ja-JP")[0]);
+    try t.expectEqualStrings("Noto Sans CJK JP", hanUnification("ja_JP.UTF-8")[0]);
+    try t.expectEqualStrings("Noto Sans CJK KR", hanUnification("ko-KR")[0]);
+    try t.expectEqualStrings("Noto Sans CJK HK", hanUnification("zh_HK.UTF-8")[0]);
+    try t.expectEqualStrings("Noto Sans CJK TC", hanUnification("zh-Hant")[0]);
+    try t.expectEqualStrings("Noto Sans CJK TC", hanUnification("zh-Hant-TW")[0]);
+    try t.expectEqualStrings("Noto Sans CJK SC", hanUnification("zh-CN")[0]);
+    try t.expectEqualStrings("Noto Sans CJK SC", hanUnification("en-US")[0]);
+
+    // macOS and Windows script/Han tables also route by subtag.
+    try t.expectEqualStrings("Hiragino Sans", scriptFallbackMacos(.han, "ja-JP")[0]);
+    try t.expectEqualStrings("PingFang TC", scriptFallbackMacos(.han, "zh-Hant")[0]);
+    try t.expectEqualStrings("Euphemia UCAS", scriptFallbackMacos(.canadian_aboriginal, "en-CA")[0]);
+    try t.expectEqualStrings("Yu Gothic", scriptFallbackWindows(.han, "ja-JP")[0]);
+    try t.expectEqualStrings("Gadugi", scriptFallbackWindows(.canadian_aboriginal, "en-CA")[0]);
 }
