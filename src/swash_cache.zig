@@ -82,17 +82,25 @@ pub const CacheKey = glyph_cache.CacheKey;
 
 const KeyContext = struct {
     pub fn hash(_: KeyContext, k: CacheKey) u64 {
-        var h = std.hash.Wyhash.init(0);
-        h.update(std.mem.asBytes(&k.font_id));
-        h.update(std.mem.asBytes(&k.glyph_id));
-        h.update(std.mem.asBytes(&k.font_size_bits));
-        const xb: u8 = @backingInt(k.x_bin);
-        const yb: u8 = @backingInt(k.y_bin);
-        h.update(std.mem.asBytes(&xb));
-        h.update(std.mem.asBytes(&yb));
-        h.update(std.mem.asBytes(&k.font_weight));
-        h.update(std.mem.asBytes(&k.flags.bits));
-        return h.final();
+        const packed_key = extern struct {
+            font_id: u32,
+            font_size_bits: u32,
+            flags: u32,
+            glyph_id: u16,
+            font_weight: u16,
+            x_bin: u8,
+            y_bin: u8,
+            pad: u16 = 0,
+        }{
+            .font_id = k.font_id,
+            .font_size_bits = k.font_size_bits,
+            .flags = k.flags.bits,
+            .glyph_id = k.glyph_id,
+            .font_weight = k.font_weight,
+            .x_bin = @backingInt(k.x_bin),
+            .y_bin = @backingInt(k.y_bin),
+        };
+        return std.hash.Wyhash.hash(0, std.mem.asBytes(&packed_key));
     }
     pub fn eql(_: KeyContext, a: CacheKey, b: CacheKey) bool {
         return CacheKey.eql(a, b);
@@ -283,6 +291,11 @@ pub const SwashCache = struct {
     raster: ?*font_raster.Raster = null,
     image_cache: std.HashMap(CacheKey, ?SwashImageOwned, KeyContext, 80),
     outline_cache: std.HashMap(CacheKey, ?[]OutlineCommand, KeyContext, 80),
+    /// Approximate heap bytes currently retained by `image_cache`.
+    image_bytes: usize = 0,
+    /// Configurable byte ceiling for `image_cache` (default 32 MiB) so
+    /// long-lived apps / zoom animations cannot grow glyph caches unboundedly.
+    max_image_bytes: usize = 32 * 1024 * 1024,
     /// `Raster.generation` observed when the caches were last cleared.
     ///
     /// `CacheKey` contains a font id but no font identity, so replacing the
@@ -341,6 +354,7 @@ pub const SwashCache = struct {
             if (entry.value_ptr.*) |*img| img.free(self.allocator);
         }
         self.image_cache.clearRetainingCapacity();
+        self.image_bytes = 0;
     }
 
     /// Drop every cached outline command while keeping cached images. Borrowed
@@ -411,14 +425,15 @@ pub const SwashCache = struct {
     /// `error.OutOfMemory` and `error.FontUnavailable` never poison the cache.
     pub fn getImage(self: *SwashCache, key: CacheKey) !?SwashImageView {
         self.syncRasterGeneration();
+        if (self.image_bytes > self.max_image_bytes and !self.image_cache.contains(key)) {
+            self.clearImages();
+        }
         const entry = try self.image_cache.getOrPut(key);
         if (!entry.found_existing) {
-            // The key is inserted before rendering; remove it again if
-            // rendering fails, otherwise the map would hold an undefined
-            // `?SwashImageOwned` (and a later clear would free garbage).
             errdefer _ = self.image_cache.remove(key);
             var owned = try self.renderImage(key);
             errdefer if (owned) |*img| img.free(self.allocator);
+            if (owned) |img| self.image_bytes += img.data.len;
             entry.value_ptr.* = owned;
         }
         const stored = entry.value_ptr.*;
@@ -737,15 +752,11 @@ fn rgbaFromRendered(allocator: std.mem.Allocator, rendered: raster_ft.Rendered) 
     const len = std.math.mul(usize, pixels, 4) catch return error.OutOfMemory;
     const row_bytes = std.math.mul(usize, width, 4) catch return error.OutOfMemory;
     const data = try allocator.alloc(u8, len);
-    // Every pixel the row slices do not cover stays clear.
-    @memset(data, 0);
 
     var y: usize = 0;
     while (y < height) : (y += 1) {
         const row = rendered.rowSlice(@intCast(y));
         const dst = data[y * row_bytes ..][0..row_bytes];
-        // Only complete BGRA quads are read; a truncated row leaves the
-        // remaining pixels transparent.
         const row_pixels = @min(width, row.len / 4);
         var x: usize = 0;
         while (x < row_pixels) : (x += 1) {
@@ -753,14 +764,41 @@ fn rgbaFromRendered(allocator: std.mem.Allocator, rendered: raster_ft.Rendered) 
             const g = row[x * 4 + 1];
             const r = row[x * 4 + 2];
             const a = row[x * 4 + 3];
-            dst[x * 4] = unpremultiply(r, a);
-            dst[x * 4 + 1] = unpremultiply(g, a);
-            dst[x * 4 + 2] = unpremultiply(b, a);
-            dst[x * 4 + 3] = a;
+            if (a == 255) {
+                dst[x * 4] = r;
+                dst[x * 4 + 1] = g;
+                dst[x * 4 + 2] = b;
+                dst[x * 4 + 3] = 255;
+            } else if (a == 0) {
+                dst[x * 4] = 0;
+                dst[x * 4 + 1] = 0;
+                dst[x * 4 + 2] = 0;
+                dst[x * 4 + 3] = 0;
+            } else {
+                const recip = UNPREMUL_RECIP[a];
+                dst[x * 4] = @intCast(@min((@as(u32, r) * recip + 0x8000) >> 16, 255));
+                dst[x * 4 + 1] = @intCast(@min((@as(u32, g) * recip + 0x8000) >> 16, 255));
+                dst[x * 4 + 2] = @intCast(@min((@as(u32, b) * recip + 0x8000) >> 16, 255));
+                dst[x * 4 + 3] = a;
+            }
+        }
+        if (row_pixels < width) {
+            @memset(dst[row_pixels * 4 ..], 0);
         }
     }
     return data;
 }
+
+/// Comptime 16.16 fixed-point reciprocal table for `(255 << 16) / a`,
+/// eliminating 3 integer divisions per pixel during BGRA unpremultiplication.
+const UNPREMUL_RECIP: [256]u32 = blk: {
+    var table: [256]u32 = undefined;
+    table[0] = 0;
+    for (1..256) |a| {
+        table[a] = (255 * 65536 + a / 2) / a;
+    }
+    break :blk table;
+};
 
 /// Straighten one premultiplied channel: `c = (c * 255 + a / 2) / a`,
 /// rounded to nearest, with `a == 0 => 0`. Clamped to 255 so malformed data

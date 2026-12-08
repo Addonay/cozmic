@@ -287,6 +287,11 @@ pub const VisualLine = struct {
 /// slice-based word payload design (TODO(shape): revisit with an arena paged
 /// store).
 pub const ShapeBuffer = struct {
+    /// Optional owning allocator for all scratch fields (`scripts`,
+    /// `visual_lines`, `cached_visual_lines`, `span_decoration_*`). When set
+    /// (e.g. `FontSystem.shape_buffer`), scratch buffers always allocate/free
+    /// from this allocator regardless of the caller's `Buffer` allocator.
+    scratch_allocator: ?std.mem.Allocator = null,
     scripts: std.ArrayList(Script) = .empty,
     span_pool: std.ArrayList(ShapeSpan) = .empty,
     word_pool: std.ArrayList(ShapeWord) = .empty,
@@ -297,25 +302,41 @@ pub const ShapeBuffer = struct {
     /// populated by `ShapeLine.fillSpanDecorations` (upstream `#511`).
     span_decoration_data: std.ArrayList(DecoRange) = .empty,
     span_decoration_offsets: std.ArrayList(GlyphRange) = .empty,
+    /// Reusable fallback scratch buffers (owned by `scratchAlloc`).
+    first_missing: std.ArrayList(usize) = .empty,
+    fb_missing: std.ArrayList(usize) = .empty,
+    fb_glyphs: std.ArrayList(ShapeGlyph) = .empty,
 
     pub fn init() ShapeBuffer {
         return .{};
     }
 
+    pub fn initWithAllocator(allocator: std.mem.Allocator) ShapeBuffer {
+        return .{ .scratch_allocator = allocator };
+    }
+
+    pub fn scratchAlloc(self: *const ShapeBuffer, fallback: std.mem.Allocator) std.mem.Allocator {
+        return self.scratch_allocator orelse fallback;
+    }
+
     pub fn deinit(self: *ShapeBuffer, alloc: std.mem.Allocator) void {
-        self.scripts.deinit(alloc);
-        for (self.span_pool.items) |*s| s.deinitChildren(alloc);
-        self.span_pool.deinit(alloc);
-        for (self.word_pool.items) |*w| w.deinitChildren(alloc);
-        self.word_pool.deinit(alloc);
-        for (self.visual_lines.items) |*vl| vl.deinit(alloc);
-        self.visual_lines.deinit(alloc);
-        for (self.cached_visual_lines.items) |*vl| vl.deinit(alloc);
-        self.cached_visual_lines.deinit(alloc);
-        for (self.glyph_sets.items) |*g| g.deinit(alloc);
-        self.glyph_sets.deinit(alloc);
-        self.span_decoration_data.deinit(alloc);
-        self.span_decoration_offsets.deinit(alloc);
+        const a = self.scratchAlloc(alloc);
+        self.scripts.deinit(a);
+        for (self.span_pool.items) |*s| s.deinitChildren(a);
+        self.span_pool.deinit(a);
+        for (self.word_pool.items) |*w| w.deinitChildren(a);
+        self.word_pool.deinit(a);
+        for (self.visual_lines.items) |*vl| vl.deinit(a);
+        self.visual_lines.deinit(a);
+        for (self.cached_visual_lines.items) |*vl| vl.deinit(a);
+        self.cached_visual_lines.deinit(a);
+        for (self.glyph_sets.items) |*g| g.deinit(a);
+        self.glyph_sets.deinit(a);
+        self.span_decoration_data.deinit(a);
+        self.span_decoration_offsets.deinit(a);
+        self.first_missing.deinit(a);
+        self.fb_missing.deinit(a);
+        self.fb_glyphs.deinit(a);
     }
 
     pub fn takeVisualLine(self: *ShapeBuffer) VisualLine {
@@ -491,6 +512,15 @@ pub const ShapeAdapter = struct {
             font: FontId,
             covered: bool,
         ) void = null,
+        /// Optional zero-alloc shaping hook returning a slice borrowed from the
+        /// backend's reusable scratch buffer (valid until the next shape call).
+        shape_run_borrowed: ?*const fn (
+            ptr: *anyopaque,
+            font: FontId,
+            text: []const u8,
+            rtl: bool,
+            features: []const Feature,
+        ) ShapeError![]const ShapedRunGlyph = null,
     };
 
     pub fn shapeRun(self: ShapeAdapter, alloc: std.mem.Allocator, font: FontId, text: []const u8, rtl: bool, features: []const Feature) ShapeError![]ShapedRunGlyph {
@@ -752,8 +782,34 @@ pub const FallbackResult = struct {
 /// NOTE: `buffer.guess_segment_properties()` (shape.rs:174-177) lives in the
 /// backend; the adapter contract requires the caller to pass the span's `rtl`
 /// consistently.
-pub fn shapeFallback(
+const TablessRun = struct {
+    slice: []const u8,
+    owned: ?[]u8 = null,
+
+    fn deinit(self: TablessRun, alloc: std.mem.Allocator) void {
+        if (self.owned) |buf| alloc.free(buf);
+    }
+};
+
+/// Borrow `run` with zero allocation when it contains no `'\t'`; otherwise
+/// return a space-rewritten owned copy.
+fn rewriteTabsBorrow(alloc: std.mem.Allocator, run: []const u8) std.mem.Allocator.Error!TablessRun {
+    if (std.mem.indexOfScalar(u8, run, '\t') == null) {
+        return .{ .slice = run, .owned = null };
+    }
+    const copy = try alloc.dupe(u8, run);
+    for (copy) |*byte| {
+        if (byte.* == '\t') byte.* = ' ';
+    }
+    return .{ .slice = copy, .owned = copy };
+}
+
+/// Shape one font run directly into `out_glyphs` and `missing_out`, avoiding
+/// per-word intermediate slice allocations when the adapter supports
+/// `shape_run_borrowed` and the run contains no tabs.
+fn shapeFallbackInto(
     alloc: std.mem.Allocator,
+    missing_alloc: std.mem.Allocator,
     adapter: ShapeAdapter,
     font: FontId,
     line: []const u8,
@@ -761,46 +817,44 @@ pub fn shapeFallback(
     start_run: usize,
     end_run: usize,
     span_rtl: bool,
-) ShapeError!FallbackResult {
+    out_glyphs: *std.ArrayList(ShapeGlyph),
+    missing_out: *std.ArrayList(usize),
+) ShapeError!void {
     const run = line[start_run..end_run];
     const fm = adapter.fontMetrics(font);
+    const tabless = try rewriteTabsBorrow(alloc, run);
+    defer tabless.deinit(alloc);
+    const feats = attrs.get_span(start_run).font_features.features.items;
 
-    // Shape plans are the backend's business: `ShapeAdapter.shapeRun` hands it
-    // the font, direction, script (via the buffer's guessed segment properties)
-    // and the run's features, which together form upstream's `ShapePlanKey`
-    // (shape.rs:190-215). This port used to keep a local six-entry FIFO keyed
-    // by font/script/direction only and then discarded the returned index
-    // without ever shaping through a plan, so it was pure bookkeeping that
-    // looked like a cache. The HarfBuzz adapter calls `hb_shape`, which
-    // resolves and caches a plan internally. Reintroducing a real plan cache
-    // would need `hb_shape_plan_create_cached` plus the full key (features and
-    // language included); that is only worth doing against a measurement, and
-    // the shaped-run cache already removes repeated work per run.
+    var owned_shaped: ?[]ShapedRunGlyph = null;
+    defer if (owned_shaped) |s| alloc.free(s);
+    const shaped: []const ShapedRunGlyph = if (adapter.vtable.shape_run_borrowed) |borrowed_fn|
+        try borrowed_fn(adapter.ptr, font, tabless.slice, span_rtl, feats)
+    else blk: {
+        const s = try adapter.shapeRun(alloc, font, tabless.slice, span_rtl, feats);
+        owned_shaped = s;
+        break :blk s;
+    };
 
-    // Tabs are shaped as spaces (shape.rs:165-173). Clusters still refer to
-    // the original bytes: a tab and a space are both one byte, so cluster
-    // offsets and attrs spans stay valid. The rewrite is byte-length
-    // preserving, which is why the run is never re-sliced for attrs.
-    const tabless = try rewriteTabs(alloc, run);
-    defer alloc.free(tabless);
-    const shaped = try adapter.shapeRun(alloc, font, tabless, span_rtl, attrs.get_span(start_run).font_features.features.items);
-    defer alloc.free(shaped);
+    const glyph_start = out_glyphs.items.len;
+    try out_glyphs.ensureUnusedCapacity(alloc, shaped.len);
 
-    var glyphs: std.ArrayList(ShapeGlyph) = .empty;
-    errdefer glyphs.deinit(alloc);
-    try glyphs.ensureTotalCapacity(alloc, shaped.len);
-    var missing: std.ArrayList(usize) = .empty;
-    errdefer missing.deinit(alloc);
+    // Fast path: when there are no attribute spans on this line, all glyphs
+    // share `default_attrs`, skipping per-glyph `attrs.get_span` calls.
+    const uniform_attrs: ?*const attrs_mod.AttrsOwned = if (attrs.spans.items.len == 0)
+        &attrs.default_attrs
+    else
+        null;
 
     for (shaped) |info| {
         const start_glyph = start_run + info.cluster;
         if (info.glyph_id == 0) {
-            try missing.append(alloc, start_glyph);
+            try missing_out.append(missing_alloc, start_glyph);
         }
-        const ga = attrs.get_span(start_glyph);
-        glyphs.appendAssumeCapacity(.{
+        const ga = uniform_attrs orelse attrs.get_span(start_glyph);
+        out_glyphs.appendAssumeCapacity(.{
             .start = start_glyph,
-            .end = end_run, // Set later (shape.rs:248).
+            .end = end_run,
             .x_advance = info.x_advance + letterSpacing(ga),
             .y_advance = info.y_advance,
             .x_offset = info.x_offset,
@@ -818,8 +872,26 @@ pub fn shapeFallback(
         });
     }
 
+    adjustGlyphEnds(out_glyphs.items[glyph_start..], span_rtl);
+}
+
+pub fn shapeFallback(
+    alloc: std.mem.Allocator,
+    adapter: ShapeAdapter,
+    font: FontId,
+    line: []const u8,
+    attrs: *const AttrsList,
+    start_run: usize,
+    end_run: usize,
+    span_rtl: bool,
+) ShapeError!FallbackResult {
+    var glyphs: std.ArrayList(ShapeGlyph) = .empty;
+    errdefer glyphs.deinit(alloc);
+    var missing: std.ArrayList(usize) = .empty;
+    errdefer missing.deinit(alloc);
+    try shapeFallbackInto(alloc, alloc, adapter, font, line, attrs, start_run, end_run, span_rtl, &glyphs, &missing);
     const owned_glyphs = try glyphs.toOwnedSlice(alloc);
-    adjustGlyphEnds(owned_glyphs, span_rtl);
+    errdefer alloc.free(owned_glyphs);
     return .{ .glyphs = owned_glyphs, .missing = try missing.toOwnedSlice(alloc) };
 }
 
@@ -934,7 +1006,7 @@ pub fn shapeRun(
 ) ShapeError!void {
     // Re-use the previous script buffer if possible (shape.rs:307-311).
     buf.scripts.clearRetainingCapacity();
-    try collectScripts(&buf.scripts, alloc, line, start_run, end_run);
+    try collectScripts(&buf.scripts, buf.scratchAlloc(alloc), line, start_run, end_run);
 
     // Per-run attr-driven primary selection (shape.rs:326-348): the query is
     // taken from the effective attrs at the run start; backends without a
@@ -948,10 +1020,14 @@ pub fn shapeRun(
     adapter.setWeight(query.weight);
     var primary = adapter.fontFor(query) orelse adapter.primaryFont();
 
+    const sa = buf.scratchAlloc(alloc);
     var primary_retried = false;
     const glyph_start = out.items.len;
-    const first = while (true) {
-        const res = shapeFallback(alloc, adapter, primary, line, attrs, start_run, end_run, span_rtl) catch |err| {
+    buf.first_missing.clearRetainingCapacity();
+    while (true) {
+        out.items.len = glyph_start;
+        buf.first_missing.clearRetainingCapacity();
+        shapeFallbackInto(alloc, sa, adapter, primary, line, attrs, start_run, end_run, span_rtl, out, &buf.first_missing) catch |err| {
             if (err != error.FontUnavailable or primary_retried) return err;
             primary_retried = true;
             const alt = adapter.fontFor(query) orelse return err;
@@ -959,31 +1035,72 @@ pub fn shapeRun(
             primary = alt;
             continue;
         };
-        break res;
-    };
-    defer alloc.free(first.missing);
-    defer alloc.free(first.glyphs);
-    try out.appendSlice(alloc, first.glyphs);
+        break;
+    }
 
-    if (first.missing.len == 0) return;
+    if (buf.first_missing.items.len == 0) return;
+
+    // Fast path: every primary glyph was missing (e.g. Arabic/Hebrew/CJK/Emoji
+    // under a Latin primary font). Try the first fallback directly; if it covers
+    // the entire run with zero missing glyphs, swap in place without allocating
+    // any HashMaps or running spliceFallback.
+    var attempt: usize = 0;
+    if (buf.first_missing.items.len == out.items.len - glyph_start) {
+        while (adapter.fallbackFor(query, script, attempt)) |fb| {
+            attempt += 1;
+            buf.fb_glyphs.clearRetainingCapacity();
+            buf.fb_missing.clearRetainingCapacity();
+            shapeFallbackInto(sa, sa, adapter, fb, line, attrs, start_run, end_run, span_rtl, &buf.fb_glyphs, &buf.fb_missing) catch |err| {
+                if (err == error.FontUnavailable) continue;
+                return err;
+            };
+            if (buf.fb_missing.items.len == 0 and buf.fb_glyphs.items.len > 0) {
+                out.items.len = glyph_start;
+                try out.appendSlice(alloc, buf.fb_glyphs.items);
+                adapter.noteFallback(query, script, fb, true);
+                return;
+            }
+            // Partial coverage on this fallback: initialize the general splice
+            // map and apply `fb` without shaping it a second time.
+            var missing: std.AutoHashMapUnmanaged(usize, void) = .empty;
+            defer missing.deinit(alloc);
+            try missing.ensureTotalCapacity(alloc, @intCast(buf.first_missing.items.len));
+            for (buf.first_missing.items) |m| missing.putAssumeCapacity(m, {});
+            const covered = try spliceFallback(out, alloc, glyph_start, buf.fb_glyphs.items, buf.fb_missing.items, &missing, span_rtl);
+            adapter.noteFallback(query, script, fb, covered);
+            while (missing.count() > 0) {
+                const fb_next = adapter.fallbackFor(query, script, attempt) orelse break;
+                attempt += 1;
+                buf.fb_glyphs.clearRetainingCapacity();
+                buf.fb_missing.clearRetainingCapacity();
+                shapeFallbackInto(sa, sa, adapter, fb_next, line, attrs, start_run, end_run, span_rtl, &buf.fb_glyphs, &buf.fb_missing) catch |err| {
+                    if (err == error.FontUnavailable) continue;
+                    return err;
+                };
+                const cov = try spliceFallback(out, alloc, glyph_start, buf.fb_glyphs.items, buf.fb_missing.items, &missing, span_rtl);
+                adapter.noteFallback(query, script, fb_next, cov);
+            }
+            return;
+        }
+        return;
+    }
 
     var missing: std.AutoHashMapUnmanaged(usize, void) = .empty;
     defer missing.deinit(alloc);
-    try missing.ensureTotalCapacity(alloc, @intCast(first.missing.len));
-    for (first.missing) |m| missing.putAssumeCapacity(m, {});
+    try missing.ensureTotalCapacity(alloc, @intCast(buf.first_missing.items.len));
+    for (buf.first_missing.items) |m| missing.putAssumeCapacity(m, {});
 
     // Fallback loop (shape.rs:350-425, `2b4c6be` non-quadratic).
-    var attempt: usize = 0;
     while (missing.count() > 0) {
         const fb = adapter.fallbackFor(query, script, attempt) orelse break;
         attempt += 1;
-        const fb_res = shapeFallback(alloc, adapter, fb, line, attrs, start_run, end_run, span_rtl) catch |err| {
+        buf.fb_glyphs.clearRetainingCapacity();
+        buf.fb_missing.clearRetainingCapacity();
+        shapeFallbackInto(sa, sa, adapter, fb, line, attrs, start_run, end_run, span_rtl, &buf.fb_glyphs, &buf.fb_missing) catch |err| {
             if (err == error.FontUnavailable) continue;
             return err;
         };
-        defer alloc.free(fb_res.missing);
-        defer alloc.free(fb_res.glyphs);
-        const covered = try spliceFallback(out, alloc, glyph_start, fb_res.glyphs, fb_res.missing, &missing, span_rtl);
+        const covered = try spliceFallback(out, alloc, glyph_start, buf.fb_glyphs.items, buf.fb_missing.items, &missing, span_rtl);
         adapter.noteFallback(query, script, fb, covered);
     }
 }
@@ -1175,7 +1292,19 @@ pub fn shapeRunCached(
     const AttrSpanT = run_cache_mod.AttrSpan;
     const items = attrs.spans.items;
     var wi: usize = 0;
-    while (wi < items.len and items[wi].end <= start_run) wi += 1;
+    if (items.len > 0) {
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid].end <= start_run) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        wi = lo;
+    }
     var wj: usize = wi;
     while (wj < items.len and items[wj].start < end_run) wj += 1;
     const empty: [0]AttrSpanT = .{};
@@ -1232,16 +1361,18 @@ pub fn shapeRunCached(
         return;
     }
 
-    var shaped: std.ArrayList(ShapeGlyph) = .empty;
-    defer shaped.deinit(alloc);
-    try shapeRun(alloc, adapter, buf, &shaped, line, attrs, start_run, end_run, span_rtl);
-    // Output gets the absolute copy; the cache keeps run-relative offsets.
-    try out.appendSlice(alloc, shaped.items);
-    try rebaseGlyphs(shaped.items, -@as(isize, @intCast(start_run)));
-    try cache.insert(&key, shaped.items);
-    // Enforce both budgets. `trim` cannot do this: during a cold burst every
-    // entry shares one age, so an age window retains them all and the entry cap
-    // goes unenforced.
+    const before_len = out.items.len;
+    try shapeRun(alloc, adapter, buf, out, line, attrs, start_run, end_run, span_rtl);
+    const newly_shaped = out.items[before_len..];
+    // Rebase in place to run-relative offsets for cache insertion, then restore.
+    if (start_run != 0) {
+        try rebaseGlyphs(newly_shaped, -@as(isize, @intCast(start_run)));
+        errdefer rebaseGlyphs(newly_shaped, @as(isize, @intCast(start_run))) catch {};
+        try cache.insert(&key, newly_shaped);
+        try rebaseGlyphs(newly_shaped, @as(isize, @intCast(start_run)));
+    } else {
+        try cache.insert(&key, newly_shaped);
+    }
     cache.enforceBudget();
 }
 
@@ -1462,10 +1593,13 @@ pub fn shapeEllipsis(
     if (word.glyphs.len == 0 or all_missing) {
         // Fall back to three ASCII periods (shape.rs:760-771).
         var dots = try buildWord(alloc, adapter, buf, "...", &single, 0, 3, level, false, shaping);
-        defer dots.deinitChildren(alloc);
-        return alloc.dupe(ShapeGlyph, dots.glyphs) catch return error.OutOfMemory;
+        const out_dots = dots.glyphs;
+        dots.glyphs = &.{};
+        return out_dots;
     }
-    return alloc.dupe(ShapeGlyph, word.glyphs) catch return error.OutOfMemory;
+    const out_word = word.glyphs;
+    word.glyphs = &.{};
+    return out_word;
 }
 
 // ---------------------------------------------------------------------------
@@ -1501,6 +1635,7 @@ pub fn isSimpleAsciiWord(line: []const u8, word_range_start: usize, word_range_e
             if (b != '\t') return false;
         }
     }
+    if (attrs.spans.items.len == 0) return true;
     const attrs_start = attrs.get_span(word_range_start);
     for (attrs.spans.items) |*s| {
         if (word_range_end <= s.start or s.end <= word_range_start) continue;
@@ -1537,7 +1672,7 @@ pub fn buildWord(
     // ArrayList growth doubling (and its copies) from the per-word hot path.
     try glyphs.ensureTotalCapacity(alloc, word_end - word_start);
 
-    if (isSimpleAsciiWord(line, word_start, word_end, attrs)) {
+    if (attrs.spans.items.len == 0 or isSimpleAsciiWord(line, word_start, word_end, attrs)) {
         try shaping.run(alloc, adapter, buf, &glyphs, line, attrs, word_start, word_end, span_rtl);
     } else {
         // Complex text path (shape.rs:865-898).
@@ -1993,7 +2128,13 @@ pub const ShapeLine = struct {
         if (self.spans.len > 0) alloc.free(self.spans);
         self.spans = &.{};
 
-        const rtl = baseLevelForText(line, direction);
+        const pure_ascii = blk: {
+            for (line) |b| {
+                if (b >= 0x80) break :blk false;
+            }
+            break :blk true;
+        };
+        const rtl = if (pure_ascii) (direction == .right_to_left) else baseLevelForText(line, direction);
 
         var spans: std.ArrayList(ShapeSpan) = .empty;
         errdefer {
@@ -2001,14 +2142,21 @@ pub const ShapeLine = struct {
             spans.deinit(alloc);
         }
         if (line.len > 0) {
-            var ld = try computeLevels(alloc, line, rtl);
-            defer ld.deinit(alloc);
-            adjustLevelsL1(ld.levels, ld.classes, line, if (rtl) LEVEL_RTL else LEVEL_LTR);
-            const runs = try levelRuns(alloc, ld.levels, 0, line.len);
-            defer alloc.free(runs);
-            for (runs) |r| {
-                const span = try buildSpan(alloc, adapter, buf, line, attrs, r.start, r.end, rtl, r.level, shaping);
+            if (pure_ascii and !rtl) {
+                // Pure-ASCII LTR fast path: single level-0 span, zero BiDi heap allocations.
+                const span = try buildSpan(alloc, adapter, buf, line, attrs, 0, line.len, false, LEVEL_LTR, shaping);
                 try spans.append(alloc, span);
+            } else {
+                var ld = try computeLevels(alloc, line, rtl);
+                defer ld.deinit(alloc);
+                adjustLevelsL1(ld.levels, ld.classes, line, if (rtl) LEVEL_RTL else LEVEL_LTR);
+                const runs = try levelRuns(alloc, ld.levels, 0, line.len);
+                defer alloc.free(runs);
+                try spans.ensureTotalCapacity(alloc, runs.len);
+                for (runs) |r| {
+                    const span = try buildSpan(alloc, adapter, buf, line, attrs, r.start, r.end, rtl, r.level, shaping);
+                    spans.appendAssumeCapacity(span);
+                }
             }
         }
         self.spans = try spans.toOwnedSlice(alloc);
@@ -2061,11 +2209,12 @@ pub const ShapeLine = struct {
         attrs: *const AttrsList,
         buf: *ShapeBuffer,
     ) ShapeError!void {
+        const sa = buf.scratchAlloc(alloc);
         buf.span_decoration_data.clearRetainingCapacity();
         buf.span_decoration_offsets.clearRetainingCapacity();
-        try buf.span_decoration_offsets.ensureTotalCapacity(alloc, self.spans.len);
+        try buf.span_decoration_offsets.ensureTotalCapacity(sa, self.spans.len);
         for (self.spans) |*span| {
-            const range = try span.decorationsInto(alloc, adapter, attrs, &buf.span_decoration_data);
+            const range = try span.decorationsInto(sa, adapter, attrs, &buf.span_decoration_data);
             buf.span_decoration_offsets.appendAssumeCapacity(range);
         }
     }
@@ -2353,6 +2502,28 @@ pub const ShapeLine = struct {
         return false;
     }
 
+    const IndexRangeIter = struct {
+        lo: usize,
+        hi: usize,
+        forward: bool,
+
+        fn init(lo: usize, hi: usize, forward: bool) @This() {
+            return .{ .lo = lo, .hi = hi, .forward = forward };
+        }
+
+        fn next(self: *@This()) ?usize {
+            if (self.lo >= self.hi) return null;
+            if (self.forward) {
+                const v = self.lo;
+                self.lo += 1;
+                return v;
+            } else {
+                self.hi -= 1;
+                return self.hi;
+            }
+        }
+    };
+
     /// Fit spans into one visual line, forward or backward (shape.rs:1744-1989).
     fn layoutSpans(
         self: *const ShapeLine,
@@ -2374,20 +2545,9 @@ pub const ShapeLine = struct {
         var total_w: f32 = 0;
         const start = start_opt orelse SpanWordGlyphPos.ZERO;
 
-        var span_order: std.ArrayList(usize) = .empty;
-        defer span_order.deinit(alloc);
-        if (direction == .forward) {
-            var si = start.span;
-            while (si < spans.len) : (si += 1) try span_order.append(alloc, si);
-        } else {
-            var si = spans.len;
-            while (si > start.span) {
-                si -= 1;
-                try span_order.append(alloc, si);
-            }
-        }
+        var span_iter = IndexRangeIter.init(start.span, spans.len, direction == .forward);
 
-        outer: for (span_order.items) |span_index| {
+        outer: while (span_iter.next()) |span_index| {
             var word_range_width: f32 = 0;
             var blanks: u32 = 0;
             const span = &spans[span_index];
@@ -2396,47 +2556,23 @@ pub const ShapeLine = struct {
             const congruent = rtl == levelIsRtl(span.level);
             const word_forward = congruent == (direction == .forward);
 
-            // Word visit order, verbatim from shape.rs:1797-1822.
-            var word_order: std.ArrayList(usize) = .empty;
-            defer word_order.deinit(alloc);
-            switch (direction) {
-                .forward => {
-                    if (congruent) {
-                        var wi = starting_word_index;
-                        while (wi < word_count) : (wi += 1) try word_order.append(alloc, wi);
-                    } else if (start_opt != null and span_index == start.span) {
-                        var wi = start.word;
-                        while (wi > 0) {
-                            wi -= 1;
-                            try word_order.append(alloc, wi);
-                        }
-                    } else {
-                        var wi = word_count;
-                        while (wi > 0) {
-                            wi -= 1;
-                            try word_order.append(alloc, wi);
-                        }
-                    }
-                },
-                .backward => {
-                    if (congruent) {
-                        var wi = word_count;
-                        while (wi > starting_word_index) {
-                            wi -= 1;
-                            try word_order.append(alloc, wi);
-                        }
-                    } else if (start_opt != null and span_index == start.span) {
-                        const hi = if (start.glyph > 0) start.word + 1 else start.word;
-                        var wi: usize = 0;
-                        while (wi < hi) : (wi += 1) try word_order.append(alloc, wi);
-                    } else {
-                        var wi: usize = 0;
-                        while (wi < word_count) : (wi += 1) try word_order.append(alloc, wi);
-                    }
-                },
-            }
+            // Word visit order, verbatim from shape.rs:1797-1822 (stack-only, zero heap allocs).
+            var word_iter: IndexRangeIter = switch (direction) {
+                .forward => if (congruent)
+                    IndexRangeIter.init(starting_word_index, word_count, true)
+                else if (start_opt != null and span_index == start.span)
+                    IndexRangeIter.init(0, start.word, false)
+                else
+                    IndexRangeIter.init(0, word_count, false),
+                .backward => if (congruent)
+                    IndexRangeIter.init(starting_word_index, word_count, false)
+                else if (start_opt != null and span_index == start.span)
+                    IndexRangeIter.init(0, if (start.glyph > 0) start.word + 1 else start.word, true)
+                else
+                    IndexRangeIter.init(0, word_count, true),
+            };
 
-            for (word_order.items) |word_idx| {
+            while (word_iter.next()) |word_idx| {
                 const word = &span.words[word_idx];
                 var word_width: f32 = 0;
                 if (span_index == start.span and word_idx == start.word) {
@@ -2624,55 +2760,86 @@ pub const ShapeLine = struct {
         match_mono_width: ?f32,
         hinting: Hinting,
     ) ShapeError!void {
-        // Take scratch pools (shape.rs:2319-2333).
+        return self.layoutToBufferWithScratchAlloc(
+            alloc,
+            buf.scratchAlloc(alloc),
+            buf,
+            font_size,
+            width_opt,
+            wrap,
+            ellipsize,
+            align_opt,
+            out,
+            match_mono_width,
+            hinting,
+        );
+    }
+
+    /// Full wrap + align + justify engine with separate allocator for `buf`
+    /// scratch pools so `FontSystem.shape_buffer` never mixes allocators with
+    /// caller-owned `LayoutLine`s. Reuses both `VisualLine` capacity in `buf`
+    /// and existing `LayoutLine.glyphs`/`decorations` capacity in `out`.
+    pub fn layoutToBufferWithScratchAlloc(
+        self: *const ShapeLine,
+        alloc: std.mem.Allocator,
+        scratch_alloc: std.mem.Allocator,
+        buf: *ShapeBuffer,
+        font_size: f32,
+        width_opt: ?f32,
+        wrap: Wrap,
+        ellipsize: Ellipsize,
+        align_opt: ?Align,
+        out: *std.ArrayList(LayoutLine),
+        match_mono_width: ?f32,
+        hinting: Hinting,
+    ) ShapeError!void {
+        // Recycle `buf.visual_lines` back into `buf.cached_visual_lines`,
+        // keeping their `ranges` capacity alive across layouts.
         var visual_lines = buf.visual_lines;
         buf.visual_lines = .empty;
         defer buf.visual_lines = visual_lines;
         var cached = buf.cached_visual_lines;
         buf.cached_visual_lines = .empty;
         defer buf.cached_visual_lines = cached;
-        // Drop the previous pool's visual lines with their `ranges` storage;
-        // `clearRetainingCapacity` alone would leak those allocations.
-        for (cached.items) |*l| l.deinit(alloc);
-        cached.clearRetainingCapacity();
         for (visual_lines.items) |*l| {
             l.clear();
-            cached.append(alloc, l.*) catch {
-                l.deinit(alloc);
+            cached.append(scratch_alloc, l.*) catch {
+                l.deinit(scratch_alloc);
                 continue;
             };
             l.ranges = .empty;
         }
         visual_lines.clearRetainingCapacity();
-        var glyph_pool = buf.glyph_sets;
-        buf.glyph_sets = .empty;
-        defer buf.glyph_sets = glyph_pool;
-        // Drop the previous pool's retained glyph buffers; they still own
-        // their `items` capacity (`clearRetainingCapacity` keeps it).
-        for (glyph_pool.items) |*g| g.deinit(alloc);
-        glyph_pool.clearRetainingCapacity();
+
+        // Recycle existing `out` glyph/decoration buffers locally using `alloc`
+        // (never storing `alloc`-owned buffers inside `buf`, which may belong
+        // to `FontSystem.allocator`).
+        var glyph_pool: std.ArrayList(std.ArrayList(LayoutGlyph)) = .empty;
+        defer {
+            for (glyph_pool.items) |*g| g.deinit(alloc);
+            glyph_pool.deinit(alloc);
+        }
+        var deco_pool: std.ArrayList(std.ArrayList(DecorationSpan)) = .empty;
+        defer {
+            for (deco_pool.items) |*d| d.deinit(alloc);
+            deco_pool.deinit(alloc);
+        }
         for (out.items) |*l| {
-            l.decorations.deinit(alloc);
-            l.decorations = .empty;
             var g = l.glyphs;
             g.clearRetainingCapacity();
-            glyph_pool.append(alloc, g) catch {
-                g.deinit(alloc);
-                continue;
-            };
+            glyph_pool.append(alloc, g) catch g.deinit(alloc);
+            var d = l.decorations;
+            d.clearRetainingCapacity();
+            deco_pool.append(alloc, d) catch d.deinit(alloc);
         }
         out.clearRetainingCapacity();
 
         var current: VisualLine = if (cached.pop()) |vl| vl else .{};
-        // On error the in-progress line is still owned here; pools restore
-        // via the defers above. Ownership transfers to `cached`/`visual_lines`
-        // at the final hand-off below, so disarm the errdefer there to avoid
-        // freeing ranges the restored pools still reference.
         var current_owned = true;
-        errdefer if (current_owned) current.deinit(alloc);
+        errdefer if (current_owned) current.deinit(scratch_alloc);
 
         if (wrap == .none) {
-            try self.layoutLine(alloc, &current, self.spans, font_size, null, self.rtl, width_opt, ellipsize);
+            try self.layoutLine(scratch_alloc, &current, self.spans, font_size, null, self.rtl, width_opt, ellipsize);
         } else {
             var total_h: f32 = 0;
             var total_n: usize = 0;
@@ -2703,7 +2870,7 @@ pub const ShapeLine = struct {
             const line_h = if (self.metrics_opt) |m| m.line_height else font_size;
             var ctx = EllipsizeCtx{
                 .line = self,
-                .alloc = alloc,
+                .alloc = scratch_alloc,
                 .font_size = font_size,
                 .width_opt = width_opt,
                 .ellipsize = ellipsize,
@@ -2742,8 +2909,8 @@ pub const ShapeLine = struct {
                                 (wrap == .word_or_glyph and word_width > limit))
                             {
                                 if (word_range_width > 0 and wrap == .word_or_glyph and word_width > limit) {
-                                    try self.addToVisualLine(alloc, &current, span_index, .{ .word = i + 1, .glyph = 0 }, fitting_start, word_range_width, blanks);
-                                    try pushVisualLine(alloc, &visual_lines, &cached, &current);
+                                    try self.addToVisualLine(scratch_alloc, &current, span_index, .{ .word = i + 1, .glyph = 0 }, fitting_start, word_range_width, blanks);
+                                    try pushVisualLine(scratch_alloc, &visual_lines, &cached, &current);
                                     blanks = 0;
                                     word_range_width = 0;
                                     fitting_start = .{ .word = i, .glyph = 0 };
@@ -2758,8 +2925,8 @@ pub const ShapeLine = struct {
                                     if (current.w + (word_range_width + gw) <= limit) {
                                         word_range_width += gw;
                                     } else {
-                                        try self.addToVisualLine(alloc, &current, span_index, .{ .word = i, .glyph = gi + 1 }, fitting_start, word_range_width, blanks);
-                                        try pushVisualLine(alloc, &visual_lines, &cached, &current);
+                                        try self.addToVisualLine(scratch_alloc, &current, span_index, .{ .word = i, .glyph = gi + 1 }, fitting_start, word_range_width, blanks);
+                                        try pushVisualLine(scratch_alloc, &visual_lines, &cached, &current);
                                         blanks = 0;
                                         word_range_width = gw;
                                         fitting_start = .{ .word = i, .glyph = gi + 1 };
@@ -2773,13 +2940,13 @@ pub const ShapeLine = struct {
                                     const trailing = (i + 1 < span.words.len) and span.words[i + 1].blank;
                                     if (trailing) {
                                         blanks -|= 1;
-                                        try self.addToVisualLine(alloc, &current, span_index, .{ .word = i + 2, .glyph = 0 }, fitting_start, width_before_last_blank, blanks);
+                                        try self.addToVisualLine(scratch_alloc, &current, span_index, .{ .word = i + 2, .glyph = 0 }, fitting_start, width_before_last_blank, blanks);
                                     } else {
-                                        try self.addToVisualLine(alloc, &current, span_index, .{ .word = i + 1, .glyph = 0 }, fitting_start, word_range_width, blanks);
+                                        try self.addToVisualLine(scratch_alloc, &current, span_index, .{ .word = i + 1, .glyph = 0 }, fitting_start, word_range_width, blanks);
                                     }
                                 }
                                 if (current.ranges.items.len > 0) {
-                                    try pushVisualLine(alloc, &visual_lines, &cached, &current);
+                                    try pushVisualLine(scratch_alloc, &visual_lines, &cached, &current);
                                     blanks = 0;
                                     total_n += 1;
                                     total_h += line_h;
@@ -2795,7 +2962,7 @@ pub const ShapeLine = struct {
                                 }
                             }
                         }
-                        try self.addToVisualLine(alloc, &current, span_index, .{ .word = 0, .glyph = 0 }, fitting_start, word_range_width, blanks);
+                        try self.addToVisualLine(scratch_alloc, &current, span_index, .{ .word = 0, .glyph = 0 }, fitting_start, word_range_width, blanks);
                     } else {
                         // Congruent walk (shape.rs:2599-2776).
                         var fitting_start = WordGlyphPos{ .word = 0, .glyph = 0 };
@@ -2814,8 +2981,8 @@ pub const ShapeLine = struct {
                                 (wrap == .word_or_glyph and word_width > limit))
                             {
                                 if (word_range_width > 0 and wrap == .word_or_glyph and word_width > limit) {
-                                    try self.addToVisualLine(alloc, &current, span_index, fitting_start, .{ .word = i, .glyph = 0 }, word_range_width, blanks);
-                                    try pushVisualLine(alloc, &visual_lines, &cached, &current);
+                                    try self.addToVisualLine(scratch_alloc, &current, span_index, fitting_start, .{ .word = i, .glyph = 0 }, word_range_width, blanks);
+                                    try pushVisualLine(scratch_alloc, &visual_lines, &cached, &current);
                                     blanks = 0;
                                     word_range_width = 0;
                                     fitting_start = .{ .word = i, .glyph = 0 };
@@ -2828,8 +2995,8 @@ pub const ShapeLine = struct {
                                     if (current.w + (word_range_width + gw) <= limit) {
                                         word_range_width += gw;
                                     } else {
-                                        try self.addToVisualLine(alloc, &current, span_index, fitting_start, .{ .word = i, .glyph = gi }, word_range_width, blanks);
-                                        try pushVisualLine(alloc, &visual_lines, &cached, &current);
+                                        try self.addToVisualLine(scratch_alloc, &current, span_index, fitting_start, .{ .word = i, .glyph = gi }, word_range_width, blanks);
+                                        try pushVisualLine(scratch_alloc, &visual_lines, &cached, &current);
                                         blanks = 0;
                                         word_range_width = gw;
                                         fitting_start = .{ .word = i, .glyph = gi };
@@ -2843,13 +3010,13 @@ pub const ShapeLine = struct {
                                     const trailing = i > 0 and span.words[i - 1].blank;
                                     if (trailing) {
                                         blanks -|= 1;
-                                        try self.addToVisualLine(alloc, &current, span_index, fitting_start, .{ .word = i - 1, .glyph = 0 }, width_before_last_blank, blanks);
+                                        try self.addToVisualLine(scratch_alloc, &current, span_index, fitting_start, .{ .word = i - 1, .glyph = 0 }, width_before_last_blank, blanks);
                                     } else {
-                                        try self.addToVisualLine(alloc, &current, span_index, fitting_start, .{ .word = i, .glyph = 0 }, word_range_width, blanks);
+                                        try self.addToVisualLine(scratch_alloc, &current, span_index, fitting_start, .{ .word = i, .glyph = 0 }, word_range_width, blanks);
                                     }
                                 }
                                 if (current.ranges.items.len > 0) {
-                                    try pushVisualLine(alloc, &visual_lines, &cached, &current);
+                                    try pushVisualLine(scratch_alloc, &visual_lines, &cached, &current);
                                     blanks = 0;
                                     total_n += 1;
                                     total_h += line_h;
@@ -2866,7 +3033,7 @@ pub const ShapeLine = struct {
                                 }
                             }
                         }
-                        try self.addToVisualLine(alloc, &current, span_index, fitting_start, .{ .word = span.words.len, .glyph = 0 }, word_range_width, blanks);
+                        try self.addToVisualLine(scratch_alloc, &current, span_index, fitting_start, .{ .word = span.words.len, .glyph = 0 }, word_range_width, blanks);
                     }
                 }
             }
@@ -2874,10 +3041,10 @@ pub const ShapeLine = struct {
 
         if (current.ranges.items.len == 0) {
             current.clear();
-            try cached.append(alloc, current);
+            try cached.append(scratch_alloc, current);
             current_owned = false;
         } else {
-            try visual_lines.append(alloc, current);
+            try visual_lines.append(scratch_alloc, current);
             current_owned = false;
         }
 
@@ -2893,10 +3060,20 @@ pub const ShapeLine = struct {
         const n_vl = visual_lines.items.len;
         for (visual_lines.items, 0..) |*vl, index| {
             if (vl.ranges.items.len == 0) continue;
-            const new_order = try self.reorder(alloc, vl.ranges.items);
-            defer alloc.free(new_order);
+            // Fast path: single range or all level-0 ranges need no L2 reorder
+            // heap allocation.
+            const needs_reorder = vl.ranges.items.len > 1 and blk: {
+                for (vl.ranges.items) |r| {
+                    if (r.level != 0) break :blk true;
+                }
+                break :blk false;
+            };
+            const single_range = [_]Range{.{ .start = 0, .end = vl.ranges.items.len }};
+            const heap_order: ?[]Range = if (needs_reorder) try self.reorder(alloc, vl.ranges.items) else null;
+            defer if (heap_order) |ho| alloc.free(ho);
+            const new_order: []const Range = heap_order orelse &single_range;
             {
-                var ll = try self.emitLine(alloc, &glyph_pool, .{
+                var ll = try self.emitLine(alloc, &glyph_pool, &deco_pool, .{
                     .vl = vl,
                     .index = index,
                     .n_vl = n_vl,
@@ -2937,13 +3114,15 @@ pub const ShapeLine = struct {
         self: *const ShapeLine,
         alloc: std.mem.Allocator,
         glyph_pool: *std.ArrayList(std.ArrayList(LayoutGlyph)),
+        deco_pool: *std.ArrayList(std.ArrayList(DecorationSpan)),
         args: EmitLineArgs,
     ) ShapeError!LayoutLine {
         var glyphs: std.ArrayList(LayoutGlyph) = if (glyph_pool.pop()) |g| g else .empty;
         errdefer glyphs.deinit(alloc);
         glyphs.clearRetainingCapacity();
-        var decorations: std.ArrayList(DecorationSpan) = .empty;
+        var decorations: std.ArrayList(DecorationSpan) = if (deco_pool.pop()) |d| d else .empty;
         errdefer decorations.deinit(alloc);
+        decorations.clearRetainingCapacity();
 
         const vl = args.vl;
         var x = args.start_x;

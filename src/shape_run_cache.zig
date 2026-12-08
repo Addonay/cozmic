@@ -50,6 +50,23 @@ pub const KeyRef = struct {
     spans: []const AttrSpan,
     /// Whether the run was shaped right-to-left.
     rtl: bool,
+
+    pub fn hash(self: *const KeyRef) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(self.text);
+        h.update(&[_]u8{@intFromBool(self.rtl)});
+        self.default_attrs.hash(&h);
+        const span_len: u64 = self.spans.len;
+        h.update(std.mem.asBytes(&span_len));
+        for (self.spans) |sp| {
+            const st: u64 = sp.start;
+            const en: u64 = sp.end;
+            h.update(std.mem.asBytes(&st));
+            h.update(std.mem.asBytes(&en));
+            sp.attrs.hash(&h);
+        }
+        return h.final();
+    }
 };
 
 /// Owned cache key. `text` and `spans` are heap-owned; each span owns an
@@ -88,32 +105,65 @@ pub const KeyOwned = struct {
         }
         return true;
     }
+
+    /// Value equality between two owned keys.
+    pub fn eqlOwned(a: *const KeyOwned, b: *const KeyOwned) bool {
+        if (!std.mem.eql(u8, a.text, b.text)) return false;
+        if (a.rtl != b.rtl) return false;
+        if (!a.default_attrs.eql(&b.default_attrs)) return false;
+        if (a.spans.len != b.spans.len) return false;
+        for (a.spans, b.spans) |*x, *y| {
+            if (x.start != y.start or x.end != y.end) return false;
+            if (!x.attrs.eql(&y.attrs)) return false;
+        }
+        return true;
+    }
 };
 
-const Entry = struct {
-    key: KeyOwned,
-    age: u64,
-    glyphs: []CachedGlyph,
+const Slot = struct {
+    occupied: bool = false,
+    key: KeyOwned = undefined,
+    hash: u64 = 0,
+    age: u64 = 0,
+    glyphs: []CachedGlyph = &.{},
     /// Approximate retained bytes, charged against the cache's byte budget.
-    bytes: usize,
-    /// Monotonic recency stamp, bumped on every `get`/`insert`.
-    ///
-    /// Distinct from `age`, which is only advanced by `trim` and therefore
-    /// ties every entry written since the last trim. Eviction order needs a
-    /// value that actually orders accesses, or a working run is evicted at the
-    /// same rate as cold churn.
-    seq: u64,
+    bytes: usize = 0,
+    lru_prev: ?u32 = null,
+    lru_next: ?u32 = null,
+    free_next: ?u32 = null,
 };
 
-/// Approximate heap footprint of one entry: the owned key's text and span
-/// table, the glyph vector, and a flat per-entry allowance for the cloned
-/// default/span attrs. Exactness is not achievable through the `attrs` API
-/// (family bytes, feature vectors and metadata are individually reachable), so
-/// this is a deliberate lower bound that still scales with the two unbounded
-/// dimensions: run length and glyph count.
+const SlotIndexCtx = struct {
+    slots: []const Slot,
+
+    pub fn hash(ctx: @This(), slot_idx: u32) u64 {
+        return ctx.slots[slot_idx].hash;
+    }
+
+    pub fn eql(ctx: @This(), a: u32, b: u32) bool {
+        if (a == b) return true;
+        return ctx.slots[a].key.eqlOwned(&ctx.slots[b].key);
+    }
+};
+
+const KeyRefAdapter = struct {
+    slots: []const Slot,
+    key_hash: u64,
+
+    pub fn hash(ctx: @This(), _: *const KeyRef) u64 {
+        return ctx.key_hash;
+    }
+
+    pub fn eql(ctx: @This(), key: *const KeyRef, slot_idx: u32) bool {
+        const slot = &ctx.slots[slot_idx];
+        return slot.hash == ctx.key_hash and slot.key.eql(key);
+    }
+};
+
+/// Approximate heap footprint of one entry.
 fn estimateBytes(text_len: usize, span_count: usize, glyph_count: usize) usize {
     const attrs_allowance: usize = 256;
-    return @sizeOf(Entry) +
+    return @sizeOf(Slot) +
         text_len +
         span_count * @sizeOf(OwnedSpanAllowance) +
         glyph_count * @sizeOf(CachedGlyph) +
@@ -125,25 +175,26 @@ const OwnedSpanAllowance = struct {
     end: usize,
 };
 
-/// Age-stamped run cache. Backed by a linear entry list (run caches are tiny;
-/// lookup cost is negligible next to shaping).
+/// O(1) HashMap + O(1) intrusive doubly-linked LRU shaped-run cache.
 ///
-/// Capacity is explicit: `insert` overwrites on key clash and `trim` evicts;
-/// nothing is ever silently dropped — every eviction goes through `trim`.
+/// Lookups (`get`) are O(1) and allocation-free via borrowed `KeyRef`.
+/// Evictions (`enforceBudget`) pop the LRU tail in O(1), and age-window
+/// pruning (`trim`) runs in O(N) with zero memmoves.
 pub const ShapeRunCache = struct {
     allocator: std.mem.Allocator,
     /// Monotonic clock. `get`/`insert` stamp entries with `now`; `trim`
     /// retains `entry.age + keep >= now` and then bumps `now` (shape_run_cache.rs:37-42).
     now: u64 = 0,
-    entries: std.ArrayList(Entry) = .empty,
-    /// Sum of `Entry.bytes`. Maintained by `insert`/`enforceBudget`/`trim`
-    /// so the byte budget can be checked without re-walking the entry list.
+    slots: std.ArrayList(Slot) = .empty,
+    index: std.HashMapUnmanaged(u32, void, SlotIndexCtx, 80) = .empty,
+    live_count: usize = 0,
+    free_head: ?u32 = null,
+    /// Intrusive LRU list: `lru_head` = most recently used, `lru_tail` = least recently used.
+    lru_head: ?u32 = null,
+    lru_tail: ?u32 = null,
+    /// Sum of `Slot.bytes` across occupied slots.
     bytes: usize = 0,
-    /// Source of `Entry.seq` values. Advances on every `get` and `insert`.
-    seq: u64 = 0,
-    /// Count and byte ceilings applied by `enforceBudget`. Defaults match the
-    /// advanced path's production budgets; a test or embedder may lower them
-    /// but not raise them past what memory accounting can justify.
+    /// Count and byte ceilings applied by `enforceBudget`.
     max_entries: usize = 16384,
     max_bytes: usize = 64 * 1024 * 1024,
 
@@ -153,23 +204,30 @@ pub const ShapeRunCache = struct {
 
     pub fn deinit(self: *ShapeRunCache) void {
         self.clear();
-        self.entries.deinit(self.allocator);
+        self.index.deinit(self.allocator);
+        self.slots.deinit(self.allocator);
     }
 
-    /// Drop every entry while keeping the backing allocation. Cold-cache
-    /// measurements (the benches) and corpus resets use this; production
-    /// callers normally rely on `enforceBudget` for bounded eviction.
+    /// Drop every entry while keeping backing allocations.
     pub fn clear(self: *ShapeRunCache) void {
-        for (self.entries.items) |*e| {
-            e.key.deinit(self.allocator);
-            self.allocator.free(e.glyphs);
+        for (self.slots.items) |*s| {
+            if (s.occupied) {
+                s.key.deinit(self.allocator);
+                self.allocator.free(s.glyphs);
+                s.occupied = false;
+            }
         }
-        self.entries.clearRetainingCapacity();
+        self.slots.clearRetainingCapacity();
+        self.index.clearRetainingCapacity();
+        self.live_count = 0;
+        self.free_head = null;
+        self.lru_head = null;
+        self.lru_tail = null;
         self.bytes = 0;
     }
 
     pub fn len(self: *const ShapeRunCache) usize {
-        return self.entries.items.len;
+        return self.live_count;
     }
 
     /// Approximate retained bytes across all entries.
@@ -181,20 +239,58 @@ pub const ShapeRunCache = struct {
         return self.now;
     }
 
-    fn findIndex(self: *const ShapeRunCache, key: *const KeyRef) ?usize {
-        for (self.entries.items, 0..) |*e, i| {
-            if (e.key.eql(key)) return i;
+    fn unlinkLru(self: *ShapeRunCache, idx: u32) void {
+        const s = &self.slots.items[idx];
+        const prev = s.lru_prev;
+        const next = s.lru_next;
+        if (prev) |p| {
+            self.slots.items[p].lru_next = next;
+        } else {
+            self.lru_head = next;
         }
-        return null;
+        if (next) |n| {
+            self.slots.items[n].lru_prev = prev;
+        } else {
+            self.lru_tail = prev;
+        }
+        s.lru_prev = null;
+        s.lru_next = null;
     }
 
-    /// Get cache item, updating age if found (shape_run_cache.rs:24-29).
+    fn pushLruFront(self: *ShapeRunCache, idx: u32) void {
+        const s = &self.slots.items[idx];
+        s.lru_prev = null;
+        s.lru_next = self.lru_head;
+        if (self.lru_head) |h| {
+            self.slots.items[h].lru_prev = idx;
+        } else {
+            self.lru_tail = idx;
+        }
+        self.lru_head = idx;
+    }
+
+    fn touchLru(self: *ShapeRunCache, idx: u32) void {
+        if (self.lru_head == idx) return;
+        self.unlinkLru(idx);
+        self.pushLruFront(idx);
+    }
+
+    fn findSlot(self: *const ShapeRunCache, key: *const KeyRef, key_hash: u64) ?u32 {
+        if (self.live_count == 0) return null;
+        return self.index.getKeyAdapted(key, KeyRefAdapter{
+            .slots = self.slots.items,
+            .key_hash = key_hash,
+        });
+    }
+
+    /// Get cache item in O(1), updating age and LRU position if found.
     pub fn get(self: *ShapeRunCache, key: *const KeyRef) ?[]CachedGlyph {
-        const i = self.findIndex(key) orelse return null;
-        self.entries.items[i].age = self.now;
-        self.seq +%= 1;
-        self.entries.items[i].seq = self.seq;
-        return self.entries.items[i].glyphs;
+        if (self.live_count == 0) return null;
+        const h = key.hash();
+        const idx = self.findSlot(key, h) orelse return null;
+        self.slots.items[idx].age = self.now;
+        self.touchLru(idx);
+        return self.slots.items[idx].glyphs;
     }
 
     /// Deep-copy a borrowed key into an owned one (text, attrs, spans).
@@ -218,95 +314,98 @@ pub const ShapeRunCache = struct {
         return .{ .text = text_copy, .default_attrs = default_copy, .spans = spans_copy, .rtl = key.rtl };
     }
 
-    /// Insert cache item with current age, cloning key and glyphs
-    /// (shape_run_cache.rs:32-34). Overwrites any existing entry for `key`.
+    /// Insert cache item with current age, cloning key and glyphs.
+    /// Overwrites any existing entry for `key` in O(1) without cloning the key.
     pub fn insert(self: *ShapeRunCache, key: *const KeyRef, glyphs: []const CachedGlyph) !void {
+        const h = key.hash();
+        const entry_bytes = estimateBytes(key.text.len, key.spans.len, glyphs.len);
+        if (self.findSlot(key, h)) |idx| {
+            const glyphs_copy = try self.allocator.dupe(CachedGlyph, glyphs);
+            const s = &self.slots.items[idx];
+            self.allocator.free(s.glyphs);
+            self.bytes -= s.bytes;
+            s.glyphs = glyphs_copy;
+            s.age = self.now;
+            s.bytes = entry_bytes;
+            self.bytes += entry_bytes;
+            self.touchLru(idx);
+            return;
+        }
+
         var owned_key = try self.cloneKey(key);
         errdefer owned_key.deinit(self.allocator);
         const glyphs_copy = try self.allocator.dupe(CachedGlyph, glyphs);
         errdefer self.allocator.free(glyphs_copy);
 
-        const entry_bytes = estimateBytes(key.text.len, key.spans.len, glyphs.len);
-        if (self.findIndex(key)) |i| {
-            const e = &self.entries.items[i];
-            e.key.deinit(self.allocator);
-            self.allocator.free(e.glyphs);
-            self.bytes -= e.bytes;
-            e.key = owned_key;
-            e.age = self.now;
-            e.glyphs = glyphs_copy;
-            e.bytes = entry_bytes;
-            self.seq +%= 1;
-            e.seq = self.seq;
-            self.bytes += entry_bytes;
-            return;
+        // Allocate a slot (reusing free list or appending) before updating `index`.
+        const reused = self.free_head != null;
+        const idx: u32 = if (self.free_head) |fh| blk: {
+            self.free_head = self.slots.items[fh].free_next;
+            break :blk fh;
+        } else blk: {
+            const next_idx: u32 = @intCast(self.slots.items.len);
+            try self.slots.append(self.allocator, .{});
+            break :blk next_idx;
+        };
+        errdefer {
+            if (reused) {
+                self.slots.items[idx].free_next = self.free_head;
+                self.free_head = idx;
+            } else {
+                _ = self.slots.pop();
+            }
         }
-        self.seq +%= 1;
-        try self.entries.append(self.allocator, .{
+
+        self.slots.items[idx] = .{
+            .occupied = true,
             .key = owned_key,
+            .hash = h,
             .age = self.now,
             .glyphs = glyphs_copy,
             .bytes = entry_bytes,
-            .seq = self.seq,
-        });
+        };
+        self.index.putContext(self.allocator, idx, {}, SlotIndexCtx{ .slots = self.slots.items }) catch |err| {
+            self.slots.items[idx].occupied = false;
+            return err;
+        };
+        self.pushLruFront(idx);
+        self.live_count += 1;
         self.bytes += entry_bytes;
     }
 
-    /// Evict least-recently-used entries until both budgets hold.
-    ///
-    /// This is the real capacity bound. `trim` is an age-window filter, so it
-    /// cannot serve this purpose: within a single cold burst every entry shares
-    /// the same age, `trim` retains them all, and the advertised entry cap
-    /// silently does nothing. Eviction uses `Entry.seq` (see that field for why
-    /// `age` cannot order entries), so a run in active use is evicted last.
-    ///
-    /// At least one entry is always kept: an entry for text the caller is
-    /// shaping right now must remain cacheable, otherwise the working set
-    /// degrades to a zero hit rate.
-    ///
-    /// Cost is one linear scan per eviction. With the production budget of
-    /// 16,384 entries that is acceptable only because evictions are rare once
-    /// the cache is warm; a cold burst of a large document pays O(n) per insert
-    /// past the cap. Replacing the backing store with a hash map plus an
-    /// eviction list would remove the quadratic term; see the audit's
-    /// optimization note. Not done here because correctness of the bound is
-    /// the defect being fixed and the measured workloads stay well under it.
+    fn releaseSlot(self: *ShapeRunCache, idx: u32) void {
+        const removed = self.index.removeContext(idx, SlotIndexCtx{ .slots = self.slots.items });
+        std.debug.assert(removed);
+        self.unlinkLru(idx);
+        const s = &self.slots.items[idx];
+        self.bytes -= s.bytes;
+        s.key.deinit(self.allocator);
+        self.allocator.free(s.glyphs);
+        s.occupied = false;
+        s.glyphs = &.{};
+        s.bytes = 0;
+        s.free_next = self.free_head;
+        self.free_head = idx;
+        self.live_count -= 1;
+    }
+
+    /// Evict least-recently-used entries in O(1) per eviction until both budgets hold.
     pub fn enforceBudget(self: *ShapeRunCache) void {
-        while (self.entries.items.len > 1 and
-            (self.entries.items.len > self.max_entries or self.bytes > self.max_bytes))
+        while (self.live_count > 1 and
+            (self.live_count > self.max_entries or self.bytes > self.max_bytes))
         {
-            self.evictLeastRecentlyUsed();
+            const victim = self.lru_tail orelse break;
+            self.releaseSlot(victim);
         }
     }
 
-    fn evictLeastRecentlyUsed(self: *ShapeRunCache) void {
-        var victim: usize = 0;
-        for (self.entries.items, 0..) |e, i| {
-            if (e.seq < self.entries.items[victim].seq) victim = i;
-        }
-        var removed = self.entries.orderedRemove(victim);
-        self.bytes -= removed.bytes;
-        removed.key.deinit(self.allocator);
-        self.allocator.free(removed.glyphs);
-    }
-
-    /// Remove anything older than `keep` ages, then bump the clock
-    /// (shape_run_cache.rs:37-42: retain `age + keep >= now`, `age += 1`).
-    ///
-    /// This is upstream's age-window filter and is **not** a capacity bound;
-    /// use `enforceBudget` for that. It also decrements the byte accounting so
-    /// `bytesUsed` stays truthful after a trim.
+    /// Remove anything older than `keep` ages in O(N), then bump the clock.
     pub fn trim(self: *ShapeRunCache, keep: u64) void {
         var i: usize = 0;
-        while (i < self.entries.items.len) {
-            const e = &self.entries.items[i];
-            if (e.age + keep >= self.now) {
-                i += 1;
-            } else {
-                var removed = self.entries.orderedRemove(i);
-                self.bytes -= removed.bytes;
-                removed.key.deinit(self.allocator);
-                self.allocator.free(removed.glyphs);
+        while (i < self.slots.items.len) : (i += 1) {
+            const s = &self.slots.items[i];
+            if (s.occupied and s.age + keep < self.now) {
+                self.releaseSlot(@intCast(i));
             }
         }
         self.now += 1;

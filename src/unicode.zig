@@ -323,6 +323,12 @@ pub fn collectScripts(
     const hi = @min(end, text.len);
     var i = @min(start, hi);
     while (i < hi) {
+        // Every ASCII codepoint (U+0000..U+007F) has script Common or Latin,
+        // both of which are always skipped by `collectScripts`.
+        if (text[i] < 0x80) {
+            i += 1;
+            continue;
+        }
         const d = decodeOne(text, i);
         switch (scriptOf(d.cp)) {
             .common, .inherited, .latin, .unknown => {},
@@ -393,6 +399,18 @@ pub const GraphemeIndices = struct {
     pub fn next(self: *GraphemeIndices) ?usize {
         if (self.pos >= self.end) return null;
         const start = self.pos;
+        // Fast path: printable ASCII followed by end or printable ASCII is
+        // always a single 1-byte grapheme cluster (UAX#29: no GB rules join
+        // two printable ASCII bytes 0x20..0x7E).
+        const b0 = self.text[start];
+        if (b0 >= 0x20 and b0 < 0x7F) {
+            const next_pos = start + 1;
+            if (next_pos >= self.end or (self.text[next_pos] >= 0x20 and self.text[next_pos] < 0x7F)) {
+                self.pos = next_pos;
+                self.state = .{};
+                return start;
+            }
+        }
         var consumed_first = false;
         while (self.pos < self.end) {
             const d = decodeOne(self.text, self.pos);

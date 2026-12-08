@@ -4974,6 +4974,7 @@ pub const required_symbols = [_][]const u8{
     "hb_buffer_add_utf16",
     "hb_buffer_add_utf32",
     "hb_buffer_add_utf8",
+    "hb_buffer_clear_contents",
     "hb_buffer_create",
     "hb_buffer_destroy",
     "hb_buffer_get_content_type",

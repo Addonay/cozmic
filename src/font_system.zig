@@ -253,6 +253,9 @@ pub const FontDb = struct {
     }
 
     pub fn face(self: *const FontDb, id: FontId) ?*const FaceInfo {
+        if (id < self.faces.items.len and self.faces.items[id].id == id) {
+            return &self.faces.items[id];
+        }
         for (self.faces.items) |*f| {
             if (f.id == id) return f;
         }
@@ -687,6 +690,36 @@ pub const MatchContext = struct {
     }
 };
 
+/// Zero-allocation borrowed-key adapter for `matches_cache.getAdapted`.
+const BorrowedMatchAdapter = struct {
+    pub fn hash(_: @This(), attrs: AttrsForMatch) u64 {
+        const name: []const u8 = switch (attrs.family) {
+            .name => |n| n,
+            else => "",
+        };
+        const stretch_num: u16 = attrs.stretch.toNumber();
+        const style_b: u8 = @backingInt(attrs.style);
+        var h = std.hash.Wyhash.init(0);
+        h.update(&[_]u8{@backingInt(std.meta.activeTag(attrs.family))});
+        h.update(std.mem.asBytes(&attrs.weight));
+        h.update(std.mem.asBytes(&stretch_num));
+        h.update(&[_]u8{style_b});
+        h.update(name);
+        return h.final();
+    }
+    pub fn eql(_: @This(), attrs: AttrsForMatch, stored: FontMatchAttrs) bool {
+        const name: []const u8 = switch (attrs.family) {
+            .name => |n| n,
+            else => "",
+        };
+        return std.meta.activeTag(attrs.family) == stored.family_tag and
+            attrs.weight == stored.weight and
+            attrs.stretch.toNumber() == stored.stretch and
+            @backingInt(attrs.style) == stored.style and
+            std.mem.eql(u8, name, stored.family_name);
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Codepoint support cache (per-font caps 512/1024, verbatim logic).
 // ---------------------------------------------------------------------------
@@ -1035,8 +1068,21 @@ const ShaperResolver = struct {
     /// closest weight. OOM is degraded to "no match" (see `matchesFor`).
     fn fontFor(ctx: *anyopaque, query: shape_mod.FontQuery) ?FontId {
         const self: *FontSystem = @ptrCast(@alignCast(ctx));
+        if (self.last_primary) |cached| {
+            if (cached.matches(query)) {
+                if (cached.font) |id| {
+                    if (self.canUseFontSource(id)) return id;
+                } else {
+                    return null;
+                }
+            }
+        }
         const matches = matchesFor(self, query) orelse return null;
-        return effectivePrimary(self, query, query.script, matches);
+        const resolved = effectivePrimary(self, query, query.script, matches);
+        if (query.family_name.len <= FontSystem.PrimaryCacheEntry.MAX_NAME) {
+            self.last_primary = FontSystem.PrimaryCacheEntry.from(query, resolved);
+        }
+        return resolved;
     }
 
     /// The named-family primary, or else the first fallback candidate for
@@ -1188,6 +1234,42 @@ const ShaperResolver = struct {
 pub const FontSystem = struct {
     pub const MATCHES_CACHE_LIMIT: usize = 256;
 
+    const PrimaryCacheEntry = struct {
+        const MAX_NAME: usize = 64;
+        family_kind: shape_mod.FontFamilyKind,
+        name_buf: [MAX_NAME]u8 = undefined,
+        name_len: u8 = 0,
+        weight: u16,
+        stretch: u8,
+        style: u8,
+        script: shape_mod.Script,
+        font: ?FontId,
+
+        fn from(query: shape_mod.FontQuery, font: ?FontId) PrimaryCacheEntry {
+            var entry = PrimaryCacheEntry{
+                .family_kind = query.family_kind,
+                .name_len = @intCast(query.family_name.len),
+                .weight = query.weight,
+                .stretch = query.stretch,
+                .style = query.style,
+                .script = query.script,
+                .font = font,
+            };
+            @memcpy(entry.name_buf[0..query.family_name.len], query.family_name);
+            return entry;
+        }
+
+        fn matches(self: *const PrimaryCacheEntry, query: shape_mod.FontQuery) bool {
+            return self.family_kind == query.family_kind and
+                self.weight == query.weight and
+                self.stretch == query.stretch and
+                self.style == query.style and
+                self.script == query.script and
+                self.name_len == query.family_name.len and
+                std.mem.eql(u8, self.name_buf[0..self.name_len], query.family_name);
+        }
+    };
+
     allocator: std.mem.Allocator,
     locale: []u8,
     db: FontDb,
@@ -1195,8 +1277,12 @@ pub const FontSystem = struct {
     matches_cache: std.HashMap(FontMatchAttrs, []FontMatchKey, MatchContext, 80),
     support_cache: std.AutoHashMap(FontId, CodepointSupport),
     monospace_ids: std.AutoHashMapUnmanaged(FontId, void) = .empty,
-    /// Scratch buffer for shaping/layout (mirrors `shape_buffer` role).
-    shape_scratch: std.ArrayList(u8),
+    /// Single-slot hot cache for `ShaperResolver.fontFor` to avoid repeated
+    /// Wyhash + HashMap lookups across consecutive words with identical attrs.
+    last_primary: ?PrimaryCacheEntry = null,
+    /// Shared reusable scratch buffer for shaping/layout (mirrors cosmic-text
+    /// `FontSystem::shape_buffer`). Owned strictly by `self.allocator`.
+    shape_buffer: shape_mod.ShapeBuffer = shape_mod.ShapeBuffer.init(),
     /// Scratch buffer for monospace fallback iteration
     /// (mirrors `monospace_fallbacks_buffer` role).
     mono_scratch: std.ArrayList(FontId),
@@ -1236,7 +1322,7 @@ pub const FontSystem = struct {
             .matches_cache = std.HashMap(FontMatchAttrs, []FontMatchKey, MatchContext, 80).init(allocator),
             .support_cache = std.AutoHashMap(FontId, CodepointSupport).init(allocator),
             .monospace_ids = .empty,
-            .shape_scratch = .empty,
+            .shape_buffer = shape_mod.ShapeBuffer.initWithAllocator(allocator),
             .mono_scratch = .empty,
         };
         // `self` now owns db/locale; only `self.deinit` may clean up.
@@ -1270,7 +1356,7 @@ pub const FontSystem = struct {
         }
         self.support_cache.deinit();
         self.monospace_ids.deinit(self.allocator);
-        self.shape_scratch.deinit(self.allocator);
+        self.shape_buffer.deinit(self.allocator);
         self.mono_scratch.deinit(self.allocator);
         if (self.shaper_backend) |*b| b.deinit();
         self.font_ids.deinit(self.allocator);
@@ -1530,6 +1616,7 @@ pub const FontSystem = struct {
     /// shaped-run cache is handled separately by the shaper backend's own
     /// generation (see `shape_hb.Backend.invalidateCaches`).
     pub fn clearMatchesCache(self: *FontSystem) void {
+        self.last_primary = null;
         var it = self.matches_cache.iterator();
         while (it.next()) |entry| {
             var key = entry.key_ptr;
@@ -1599,13 +1686,14 @@ pub const FontSystem = struct {
     /// copied by value for `remove`, then the copy's allocation is freed;
     /// `gop.key_ptr` is not dereferenced after `remove`.
     pub fn getFontMatches(self: *FontSystem, attrs: AttrsForMatch) std.mem.Allocator.Error![]const FontMatchKey {
+        // Fast path: zero-allocation borrowed-key hit check.
+        if (self.matches_cache.getAdapted(attrs, BorrowedMatchAdapter{})) |hit| {
+            return hit;
+        }
         if (self.matches_cache.count() >= MATCHES_CACHE_LIMIT) {
             self.clearMatchesCache();
         }
         var owned_key = try FontMatchAttrs.fromAttrs(self.allocator, attrs);
-        // If `getOrPut` itself OOMs the map keeps nothing, so free the
-        // owned key here (otherwise it leaks). After a successful
-        // `getOrPut` the key is owned by the map (miss) or redundant (hit).
         const gop = self.matches_cache.getOrPut(owned_key) catch |e| {
             owned_key.free(self.allocator);
             return e;

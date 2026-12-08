@@ -185,6 +185,17 @@ pub const FontEntry = struct {
     /// differs from the applied one. Static faces benefit identically: their
     /// coordinates never change after the first application.
     applied_weight: ?u16 = null,
+    /// HarfBuzz-computed single ASCII space (`" "`) result per direction,
+    /// cached for the last shaped weight so spaced runs skip redundant
+    /// single-space HarfBuzz calls while remaining bit-identical to HarfBuzz.
+    space_cache_ltr: ?CachedSpace = null,
+    space_cache_rtl: ?CachedSpace = null,
+};
+
+const CachedSpace = struct {
+    weight: ?u16,
+    has_glyph: bool,
+    glyph: shape_mod.ShapedRunGlyph,
 };
 
 /// Fontconfig/FreeType pack named-instance bits into the high half of
@@ -273,6 +284,11 @@ pub const Backend = struct {
     allocator: std.mem.Allocator,
     buffer: hb.Buffer,
     entries: std.ArrayList(FontEntry) = .empty,
+    /// O(1) `FontId -> index in entries` lookup table.
+    id_to_index: std.AutoHashMapUnmanaged(u32, usize) = .empty,
+    /// Reusable per-run HarfBuzz output scratch buffer (eliminates per-word
+    /// heap allocation/free round trips through `VTable.shape_run_borrowed`).
+    run_scratch: std.ArrayList(shape_mod.ShapedRunGlyph) = .empty,
     /// Weight applied to every variation-aware HarfBuzz query
     /// (`ShapeAdapter.set_weight`). 400 = normal; static faces ignore it.
     current_weight: u16 = 400,
@@ -343,10 +359,12 @@ pub const Backend = struct {
 
     pub fn deinit(self: *Backend) void {
         self.run_cache.deinit();
+        self.run_scratch.deinit(self.allocator);
         self.clearFallbackMemo();
         self.fallback_memo.deinit(self.allocator);
         for (self.entries.items) |*e| self.destroyEntry(e);
         self.entries.deinit(self.allocator);
+        self.id_to_index.deinit(self.allocator);
         self.buffer.destroy();
         self.resolver = null;
     }
@@ -428,20 +446,26 @@ pub const Backend = struct {
     /// fallback memo first: the usable candidate set changes, so previously
     /// memoized preferences/negatives may be stale (see module header).
     fn insertEntry(self: *Backend, entry: FontEntry) !void {
-        for (self.entries.items) |*old| {
-            if (old.id == entry.id) {
-                self.invalidateCaches();
-                self.destroyEntry(old);
-                old.* = entry;
-                self.generation +%= 1;
-                return;
-            }
+        if (self.id_to_index.get(entry.id)) |idx| {
+            const old = &self.entries.items[idx];
+            self.invalidateCaches();
+            self.destroyEntry(old);
+            old.* = entry;
+            self.generation +%= 1;
+            return;
         }
+        const new_idx = self.entries.items.len;
+        self.id_to_index.ensureUnusedCapacity(self.allocator, 1) catch |err| {
+            var owned = entry;
+            self.destroyEntry(&owned);
+            return err;
+        };
         self.entries.append(self.allocator, entry) catch |err| {
             var owned = entry;
             self.destroyEntry(&owned);
             return err;
         };
+        self.id_to_index.putAssumeCapacity(entry.id, new_idx);
         self.invalidateCaches();
         self.generation +%= 1;
     }
@@ -679,41 +703,32 @@ pub const Backend = struct {
     /// never clears `load_error`; a successful retry through `ensureLoaded`
     /// makes the id usable again.
     pub fn canUse(self: *const Backend, id: shape_mod.FontId) bool {
-        for (self.entries.items) |*e| {
-            if (e.id == id) return !e.load_error;
-        }
-        return false;
+        const idx = self.id_to_index.get(id) orelse return false;
+        return !self.entries.items[idx].load_error;
     }
 
     /// Registered source path for a lazy entry; `null` for unknown ids and
     /// eager (bytes) entries.
     pub fn sourcePath(self: *const Backend, id: shape_mod.FontId) ?[]const u8 {
-        for (self.entries.items) |*e| {
-            if (e.id != id) continue;
-            return switch (e.source) {
-                .blob => null,
-                .path => |p| p.path,
-            };
-        }
-        return null;
+        const idx = self.id_to_index.get(id) orelse return null;
+        return switch (self.entries.items[idx].source) {
+            .blob => null,
+            .path => |p| p.path,
+        };
     }
 
     /// Registered bytes for `id` once loaded, or `null` for unknown ids and
     /// lazy entries that have not been loaded yet.
     pub fn fontBytes(self: *const Backend, id: shape_mod.FontId) ?[]const u8 {
-        for (self.entries.items) |*e| {
-            if (e.id == id) return if (e.blob) |b| b.bytes else null;
-        }
-        return null;
+        const idx = self.id_to_index.get(id) orelse return null;
+        return if (self.entries.items[idx].blob) |b| b.bytes else null;
     }
 
     /// The loaded blob for `id` (borrowed; `retain` it to keep it), or `null`
     /// for unknown ids and lazy entries that have not been loaded yet.
     pub fn fontBlob(self: *const Backend, id: shape_mod.FontId) ?*font_blob.Blob {
-        for (self.entries.items) |*e| {
-            if (e.id == id) return e.blob;
-        }
-        return null;
+        const idx = self.id_to_index.get(id) orelse return null;
+        return self.entries.items[idx].blob;
     }
 
     // -----------------------------------------------------------------------
@@ -755,6 +770,8 @@ pub const Backend = struct {
     /// performance cache, never a correctness dependency, so the failure is
     /// not surfaced (the shape path has no error channel for it anyway).
     fn memoGetOrPut(self: *Backend, query: shape_mod.FontQuery, script: shape_mod.Script) ?*FallbackMemoValue {
+        // Fast path: zero-allocation lookup on hit.
+        if (self.memoGet(query, script)) |existing| return existing;
         if (self.fallback_memo.count() >= FALLBACK_MEMO_CAP) self.clearFallbackMemo();
         const owned_name = self.allocator.dupe(u8, query.family_name) catch return null;
         var key = memoKey(query, script);
@@ -766,7 +783,6 @@ pub const Backend = struct {
         if (gop.found_existing) {
             self.allocator.free(owned_name);
         } else {
-            // `getOrPut` leaves a fresh value uninitialized.
             gop.value_ptr.* = .{};
         }
         return gop.value_ptr;
@@ -865,10 +881,9 @@ pub const Backend = struct {
     }
 
     fn entryFor(self: *Backend, font: shape_mod.FontId) *FontEntry {
-        for (self.entries.items) |*e| {
-            if (e.id == font) return e;
-        }
-        std.debug.panic("hb_backend: font id {d} is not registered; call addFont first", .{font});
+        const idx = self.id_to_index.get(font) orelse
+            std.debug.panic("hb_backend: font id {d} is not registered; call addFont first", .{font});
+        return &self.entries.items[idx];
     }
 
     /// Borrowing adapter over this backend. `fallback_font` is not wired yet
@@ -897,6 +912,7 @@ const vtable: shape_mod.ShapeAdapter.VTable = .{
     .probe_pair = probePairFn,
     .note_fallback = noteFallbackFn,
     .run_cache = runCacheFn,
+    .shape_run_borrowed = shapeRunBorrowedFn,
 };
 
 fn runCacheFn(ptr: *anyopaque) ?*shape_mod.ShapeRunCache {
@@ -931,32 +947,46 @@ fn setWeightFn(ptr: *anyopaque, weight: u16) void {
     self.current_weight = weight;
 }
 
-fn shapeRunImpl(
+fn shapeRunBorrowedImpl(
     self: *Backend,
-    alloc: std.mem.Allocator,
     font: shape_mod.FontId,
     text: []const u8,
     rtl: bool,
     features: []const attrs_mod.Feature,
-) shape_mod.ShapeError![]shape_mod.ShapedRunGlyph {
-    if (text.len == 0) return alloc.alloc(shape_mod.ShapedRunGlyph, 0);
+) shape_mod.ShapeError![]const shape_mod.ShapedRunGlyph {
+    self.run_scratch.clearRetainingCapacity();
+    if (text.len == 0) return &.{};
     std.debug.assert(text.len <= std.math.maxInt(c_int));
     const entry = self.entryFor(font);
     try self.ensureEntryLoaded(entry);
+
+    // Fast path: single ASCII space with no custom OpenType features.
+    // Reuses the exact HarfBuzz result computed on first encounter for this
+    // face, direction, and weight (bit-for-bit identical to hb_shape).
+    if (text.len == 1 and text[0] == ' ' and features.len == 0) {
+        const slot = if (rtl) &entry.space_cache_rtl else &entry.space_cache_ltr;
+        if (slot.*) |cached| {
+            if (cached.weight == self.current_weight) {
+                if (!cached.has_glyph) return &.{};
+                try self.run_scratch.ensureTotalCapacity(self.allocator, 1);
+                self.run_scratch.appendAssumeCapacity(cached.glyph);
+                return self.run_scratch.items;
+            }
+        }
+    }
+
     applyWeight(entry, self.current_weight);
 
-    self.buffer.reset();
+    self.buffer.clearContents();
     self.buffer.setDirection(if (rtl) .rtl else .ltr);
     self.buffer.addUTF8(text);
     self.buffer.guessSegmentProperties();
-    // Small feature sets are usual; keep those on the stack, preserving
-    // ordering so duplicate tags retain HarfBuzz's last-setting-wins rule.
     var feature_buf: [16]hb.Feature = undefined;
     const hb_features = if (features.len <= feature_buf.len)
         feature_buf[0..features.len]
     else
-        try alloc.alloc(hb.Feature, features.len);
-    defer if (features.len > feature_buf.len) alloc.free(hb_features);
+        try self.allocator.alloc(hb.Feature, features.len);
+    defer if (features.len > feature_buf.len) self.allocator.free(hb_features);
     for (features, hb_features) |feature, *converted| {
         const tag = feature.tag.bytes;
         converted.* = .{
@@ -966,46 +996,64 @@ fn shapeRunImpl(
             .end = std.math.maxInt(c_uint),
         };
     }
-    // `hb_shape` with a non-empty feature array applies every feature over the
-    // whole run (our start/end are 0..max), which is what upstream passes to
-    // `shape_with_plan` (shape.rs:181-215). Passing `null` here would silently
-    // discard every requested OpenType setting.
     hb.shape(entry.font.?, self.buffer, hb_features);
 
     const len = self.buffer.getLength();
     const infos = self.buffer.getGlyphInfos();
-    // `hb_buffer_get_glyph_positions` only returns NULL from a buffer message
-    // callback (never our case) or for an empty buffer; the old extern-based
-    // code asserted on a length mismatch and skipped the copy loop instead of
-    // indexing a null pointer.
     const positions_opt = self.buffer.getGlyphPositions();
     std.debug.assert(len == infos.len and (positions_opt != null or len == 0));
 
-    var out: std.ArrayList(shape_mod.ShapedRunGlyph) = .empty;
-    errdefer out.deinit(alloc);
     const count: usize = @intCast(len);
-    try out.ensureTotalCapacity(alloc, count);
+    try self.run_scratch.ensureTotalCapacity(self.allocator, count);
     if (positions_opt) |positions| {
         std.debug.assert(count == positions.len);
-        const upem_f: f32 = @floatFromInt(entry.upem);
+        const inv_upem: f32 = 1.0 / @as(f32, @floatFromInt(entry.upem));
         var i: usize = 0;
         while (i < count) : (i += 1) {
             const info = infos[i];
             const pos = positions[i];
-            // HarfBuzz emits horizontal runs in visual order (RTL clusters run
-            // right-to-left), matching the CharmapAdapter convention that
-            // `adjustGlyphEnds` and the BiDi reorder rely on.
-            out.appendAssumeCapacity(.{
+            self.run_scratch.appendAssumeCapacity(.{
                 .glyph_id = if (info.codepoint > std.math.maxInt(u16)) 0 else @intCast(info.codepoint),
                 .cluster = info.cluster,
-                .x_advance = @as(f32, @floatFromInt(pos.x_advance)) / upem_f,
-                .y_advance = @as(f32, @floatFromInt(pos.y_advance)) / upem_f,
-                .x_offset = @as(f32, @floatFromInt(pos.x_offset)) / upem_f,
-                .y_offset = @as(f32, @floatFromInt(pos.y_offset)) / upem_f,
+                .x_advance = @as(f32, @floatFromInt(pos.x_advance)) * inv_upem,
+                .y_advance = @as(f32, @floatFromInt(pos.y_advance)) * inv_upem,
+                .x_offset = @as(f32, @floatFromInt(pos.x_offset)) * inv_upem,
+                .y_offset = @as(f32, @floatFromInt(pos.y_offset)) * inv_upem,
             });
         }
     }
-    return out.toOwnedSlice(alloc);
+    if (text.len == 1 and text[0] == ' ' and features.len == 0 and self.run_scratch.items.len <= 1) {
+        const slot = if (rtl) &entry.space_cache_rtl else &entry.space_cache_ltr;
+        slot.* = .{
+            .weight = self.current_weight,
+            .has_glyph = self.run_scratch.items.len == 1,
+            .glyph = if (self.run_scratch.items.len == 1) self.run_scratch.items[0] else undefined,
+        };
+    }
+    return self.run_scratch.items;
+}
+
+fn shapeRunBorrowedFn(
+    ptr: *anyopaque,
+    font: shape_mod.FontId,
+    text: []const u8,
+    rtl: bool,
+    features: []const attrs_mod.Feature,
+) shape_mod.ShapeError![]const shape_mod.ShapedRunGlyph {
+    const self: *Backend = @ptrCast(@alignCast(ptr));
+    return shapeRunBorrowedImpl(self, font, text, rtl, features);
+}
+
+fn shapeRunImpl(
+    self: *Backend,
+    alloc: std.mem.Allocator,
+    font: shape_mod.FontId,
+    text: []const u8,
+    rtl: bool,
+    features: []const attrs_mod.Feature,
+) shape_mod.ShapeError![]shape_mod.ShapedRunGlyph {
+    const borrowed = try shapeRunBorrowedImpl(self, font, text, rtl, features);
+    return try alloc.dupe(shape_mod.ShapedRunGlyph, borrowed);
 }
 
 fn shapeRunFn(
@@ -1147,11 +1195,10 @@ fn probePairFn(ptr: *anyopaque, font: shape_mod.FontId, c1: u21, c2: u21) shape_
     n += @as(usize, std.unicode.utf8Encode(c2, pair[n..]) catch 0);
     if (n == 0) return .{ .count = 0, .shaped_ids = .{ 0, 0 }, .charmap_ids = charmap_ids };
 
-    const shaped = shapeRunImpl(self, self.allocator, font, pair[0..n], false, &.{}) catch {
+    const shaped = shapeRunBorrowedImpl(self, font, pair[0..n], false, &.{}) catch {
         // Conservative: count < 2 makes `probeKeepsPair` keep the pair joined.
         return .{ .count = 0, .shaped_ids = .{ 0, 0 }, .charmap_ids = charmap_ids };
     };
-    defer self.allocator.free(shaped);
 
     var result: shape_mod.ProbeResult = .{ .count = shaped.len, .charmap_ids = charmap_ids };
     if (shaped.len >= 1) result.shaped_ids[0] = shaped[0].glyph_id;
