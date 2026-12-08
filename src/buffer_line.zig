@@ -240,18 +240,6 @@ fn reclaimLayoutList(list: *LayoutLineList) void {
     list.clearRetainingCapacity();
 }
 
-/// TODO(shape): `shape.zig:layoutToBuffer` reuses its scratch pools with
-/// `clearRetainingCapacity`, which drops the old entries without calling
-/// `deinit` (Rust `Vec::clear` drops them), leaking the pooled glyph lists
-/// and visual-line range buffers across calls. Drain them here before each
-/// layout until shape.zig fixes its pooling; this is a no-op once it does.
-fn drainShapePools(buffer: *ShapeBuffer, allocator: Allocator) void {
-    for (buffer.glyph_sets.items) |*glyphs| glyphs.deinit(allocator);
-    buffer.glyph_sets.clearRetainingCapacity();
-    for (buffer.cached_visual_lines.items) |*vl| vl.deinit(allocator);
-    buffer.cached_visual_lines.clearRetainingCapacity();
-}
-
 fn deinitLayoutCache(cache: *cached_mod.Cached(LayoutLineList), allocator: Allocator) void {
     if (cache.takeUnused()) |list_val| {
         var list = list_val;
@@ -280,9 +268,6 @@ pub const BufferLine = struct {
     alignment: ?Align,
     shape_cache: cached_mod.Cached(ShapeLine),
     layout_cache: cached_mod.Cached(LayoutLineList),
-    /// Owned shape scratch (mirrors cosmic-text's `font_system.shape_buffer`
-    /// threading; see the shape.zig boundary note).
-    shape_buffer: ShapeBuffer,
     shaping: Shaping,
     metadata: ?usize,
 
@@ -306,7 +291,6 @@ pub const BufferLine = struct {
             .alignment = null,
             .shape_cache = .empty,
             .layout_cache = .empty,
-            .shape_buffer = ShapeBuffer.init(),
             .shaping = shaping,
             .metadata = null,
         };
@@ -332,7 +316,6 @@ pub const BufferLine = struct {
             .alignment = null,
             .shape_cache = .empty,
             .layout_cache = .empty,
-            .shape_buffer = ShapeBuffer.init(),
             .shaping = shaping,
             .metadata = null,
         };
@@ -341,7 +324,6 @@ pub const BufferLine = struct {
     pub fn deinit(self: *BufferLine) void {
         deinitShapeCache(&self.shape_cache, self.allocator);
         deinitLayoutCache(&self.layout_cache, self.allocator);
-        self.shape_buffer.deinit(self.allocator);
         self.text.deinit(self.allocator);
         self.attrs_list.deinit();
         self.* = undefined;
@@ -561,7 +543,6 @@ pub const BufferLine = struct {
             .alignment = self.alignment,
             .shape_cache = .empty,
             .layout_cache = .empty,
-            .shape_buffer = ShapeBuffer.init(),
             .shaping = self.shaping,
             .metadata = null,
         };
@@ -589,7 +570,6 @@ pub const BufferLine = struct {
             .alignment = self.alignment,
             .shape_cache = .empty,
             .layout_cache = .empty,
-            .shape_buffer = ShapeBuffer.init(),
             .shaping = self.shaping,
             .metadata = null,
         };
@@ -637,7 +617,7 @@ pub const BufferLine = struct {
                 self.shaping,
                 tab_width,
                 direction,
-                &self.shape_buffer,
+                &font_system.shape_buffer,
             ) catch |err| {
                 // Keep the (partially built) payload for reuse; never leak it.
                 self.shape_cache = .{ .unused = line };
@@ -675,13 +655,6 @@ pub const BufferLine = struct {
         if (self.layout_cache.isUnused()) {
             const line_align = self.alignment;
             var list = self.layout_cache.takeUnused() orelse LayoutLineList.empty;
-            // Reclaim: free glyph/decorations buffers, keep the outer
-            // allocation. NOTE(shape.zig): handing these `LayoutLine`s to
-            // `layoutToBuffer` would leak its pooled glyph/range buffers
-            // (see `drainShapePools`); freeing here is the old buffer_line
-            // reclaim path and avoids feeding that pool.
-            reclaimLayoutList(&list);
-            drainShapePools(&self.shape_buffer, self.allocator);
             const shape_ptr = self.shape(font_system, tab_width, direction) catch |err| {
                 self.layout_cache = .{ .unused = list };
                 return err;
@@ -691,7 +664,7 @@ pub const BufferLine = struct {
                 self.allocator,
                 font_system,
                 &self.attrs_list,
-                &self.shape_buffer,
+                &font_system.shape_buffer,
             ) catch |err| {
                 self.layout_cache = .{ .unused = list };
                 return err;
@@ -699,7 +672,7 @@ pub const BufferLine = struct {
             layoutShapeLine(
                 shape_ptr,
                 self.allocator,
-                &self.shape_buffer,
+                &font_system.shape_buffer,
                 font_size,
                 width_opt,
                 wrap,
@@ -759,7 +732,6 @@ pub const BufferLine = struct {
             .alignment = null,
             .shape_cache = .empty,
             .layout_cache = .empty,
-            .shape_buffer = ShapeBuffer.init(),
             .shaping = .advanced,
             .metadata = null,
         };

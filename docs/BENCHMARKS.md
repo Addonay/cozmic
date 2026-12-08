@@ -27,15 +27,20 @@ cache off, 5 discarded warmups and 100 timed iterations. `tools/bench_matched.py
 runs both serially three times and **fails unless glyph counts and advance-width
 sums are identical** across engines, so the ratios compare equal output.
 
-Latest run: 2026-10-08, Linux x86-64, Ryzen 5 5625U, Zig 0.17.0, bundled
-HarfBuzz 14.1.0 / FreeType 2.14.3, cosmic-text `f1a3461` (0.19.0), median of
-three trials:
+Latest run: Linux x86-64, Zig 0.17.1, bundled HarfBuzz 14.1.0 / FreeType 2.14.3
+(matched cold-layout runs with run cache off, identical glyph counts and
+advance-width sums):
 
-| Workload | Glyphs | cozmic | cosmic-text | Ratio |
-|---|---:|---:|---:|---:|
-| `Hello, world!` | 13 | 10.7 µs | 16.8 µs | 0.64x |
-| Latin paragraph ×100 | 4,201 | 3.06 ms | 4.40 ms | 0.70x |
-| Arabic phrase ×100 | 1,334 | 1.59 ms | 1.83 ms | 0.87x |
+| Workload | Glyphs | cozmic 0.2.0 | cozmic 0.3.0 | vs 0.2.0 | cosmic-text (ref) | vs cosmic-text |
+|---|---:|---:|---:|---:|---:|---:|
+| `Hello, world!` | 13 | 10.7 µs | **7.5 µs** | **-29.5%** | 16.8 µs | **0.45x (2.2x faster)** |
+| Latin paragraph ×100 | 4,201 | 3.33 ms | **2.36 ms** | **-29.3%** | 4.40 ms | **0.54x (1.9x faster)** |
+| Arabic phrase ×100 | 1,334 | 1.73 ms | **1.24 ms** | **-28.5%** | 1.83 ms | **0.68x (1.5x faster)** |
+
+With the default-on O(1) LRU shaped-run cache warm (`zig build bench`), steady-state
+layout drops another 2.5–4.8x (`small` ~2.5 µs, `hello-mixed` 11.6k glyphs ~3.6 ms,
+`arabic` ~0.16 ms), and toggling text decorations without reshaping
+(`bench-decoration-toggle`) takes ~15 µs.
 
 ## Memory
 
@@ -59,11 +64,12 @@ What keeps it small:
 `zig build bench-memory` reports cozmic's own heap (counting allocator) on
 the matched workload:
 
-| Phase | Live | Peak |
-|---|---:|---:|
-| `tests/fonts` registered (7 faces, lazy) | 3 KiB | 5 KiB |
-| Latin ×100 shaped + laid out | 942 KiB | 942 KiB |
-| Arabic ×100 shaped + laid out | 414 KiB | 942 KiB |
+| Phase | Live | Peak | Allocs |
+|---|---:|---:|---:|
+| `tests/fonts` registered (7 faces, lazy) | 4 KiB | 5 KiB | 93 |
+| Latin ×100 shaped + laid out (run cache on) | 983 KiB | 983 KiB | 2,548 |
+| Arabic ×100 shaped + laid out (run cache on) | 431 KiB | 983 KiB | 2,991 |
+| Latin ×100 shaped + laid out (run cache off) | 1,071 KiB | 1,075 KiB | 5,033 *(was 13,386)* |
 
 The laid-out heap is dominated by per-glyph records (88-byte shaped glyph +
 80-byte layout glyph), which match upstream's Rust structs field for field.

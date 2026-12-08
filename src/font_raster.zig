@@ -114,6 +114,8 @@ pub const Raster = struct {
     allocator: std.mem.Allocator,
     library: raster_ft.Library,
     faces: std.ArrayList(FaceEntry) = .empty,
+    /// O(1) `font_id -> index in faces` lookup table.
+    id_to_index: std.AutoHashMapUnmanaged(u32, usize) = .empty,
     /// Renders COLRv1 glyphs. Its last image is what `rasterize` returned, so
     /// it follows the same borrow rule as FreeType's glyph slot.
     color_painter: color_raster.Painter = .{},
@@ -134,6 +136,7 @@ pub const Raster = struct {
         if (color_raster.supported) self.color_painter.deinit();
         for (self.faces.items) |*entry| entry.destroy(self.allocator);
         self.faces.deinit(self.allocator);
+        self.id_to_index.deinit(self.allocator);
         self.library.deinit();
         self.* = undefined;
     }
@@ -176,19 +179,25 @@ pub const Raster = struct {
     /// Insert `entry`, replacing any existing entry with the same id. Takes
     /// ownership of `entry` in every case (including failure).
     fn insertEntry(self: *Raster, entry: FaceEntry) !void {
-        for (self.faces.items) |*old| {
-            if (old.font_id == entry.font_id) {
-                old.destroy(self.allocator);
-                old.* = entry;
-                self.generation +%= 1;
-                return;
-            }
+        if (self.id_to_index.get(entry.font_id)) |idx| {
+            const old = &self.faces.items[idx];
+            old.destroy(self.allocator);
+            old.* = entry;
+            self.generation +%= 1;
+            return;
         }
+        const new_idx = self.faces.items.len;
+        self.id_to_index.ensureUnusedCapacity(self.allocator, 1) catch |err| {
+            var owned = entry;
+            owned.destroy(self.allocator);
+            return err;
+        };
         self.faces.append(self.allocator, entry) catch |err| {
             var owned = entry;
             owned.destroy(self.allocator);
             return err;
         };
+        self.id_to_index.putAssumeCapacity(entry.font_id, new_idx);
         self.generation +%= 1;
     }
 
@@ -256,43 +265,27 @@ pub const Raster = struct {
     /// negative-cached by `ensureEntryLoaded`), an unknown id is `null`, while
     /// `error.OutOfMemory` propagates so callers that can handle errors do not
     /// have to read a transient allocation failure as "not found".
-    pub fn ensureFace(self: *Raster, font_id: u32) !?*raster_ft.Face {
-        for (self.faces.items) |*entry| {
-            if (entry.font_id != font_id) continue;
-            if (!entry.loaded) {
-                self.ensureEntryLoaded(entry) catch |err| {
-                    if (err == error.OutOfMemory) return error.OutOfMemory;
-                    return null;
-                };
-            }
-            if (!entry.loaded) return null;
-            return &entry.face.?;
+    fn ensureEntry(self: *Raster, font_id: u32) !?*FaceEntry {
+        const idx = self.id_to_index.get(font_id) orelse return null;
+        const entry = &self.faces.items[idx];
+        if (!entry.loaded) {
+            self.ensureEntryLoaded(entry) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return null;
+            };
         }
-        return null;
+        if (!entry.loaded) return null;
+        return entry;
     }
 
-    /// True when a `null` from `rasterize` for `font_id` means "missing glyph"
-    /// rather than "the registered source is currently unusable".
-    ///
-    /// - Unknown ids return `true`: registration is not what this answers, and
-    ///   `rasterize` reports an unknown id as an ordinary (negatively cached)
-    ///   `null` miss.
-    /// - Loaded entries and not-yet-touched lazy entries return `true` (a load
-    ///   attempt can still run).
-    /// - Registered entries with a cached lazy-load failure (`load_error`)
-    ///   return `false`, including the window where the single retry is still
-    ///   pending, so a caller cannot mistake a source failure for a missing
-    ///   glyph and cache it permanently.
-    ///
-    /// Never reads a file, clears the failure, or consumes the retry: callers
-    /// must still call `rasterize`/`ensureFace` to give the retry a chance.
-    /// Re-registering the id (`addFont`/`addFontSource`) replaces the entry and
-    /// makes it usable again.
+    pub fn ensureFace(self: *Raster, font_id: u32) !?*raster_ft.Face {
+        const entry = (try self.ensureEntry(font_id)) orelse return null;
+        return &entry.face.?;
+    }
+
     pub fn canUse(self: *const Raster, font_id: u32) bool {
-        for (self.faces.items) |*entry| {
-            if (entry.font_id == font_id) return !entry.load_error;
-        }
-        return true;
+        const idx = self.id_to_index.get(font_id) orelse return true;
+        return !self.faces.items[idx].load_error;
     }
 
     /// Number of registered faces whose bytes are loaded (eager registrations
@@ -348,11 +341,12 @@ pub const Raster = struct {
         y_offset: f32,
         flags: glyph_cache.CacheKeyFlags,
     ) !?raster_ft.Rendered {
-        const face = (try self.ensureFace(font_id)) orelse return null;
+        const entry = (try self.ensureEntry(font_id)) orelse return null;
+        const face = &entry.face.?;
         if (color_raster.supported) {
             self.color_painter.releaseImage();
             if (face.hasColor()) {
-                if (self.rasterizeColor(font_id, glyph_id, font_size, weight, x_offset, y_offset, flags)) |rendered| {
+                if (self.rasterizeColor(entry, glyph_id, font_size, weight, x_offset, y_offset, flags)) |rendered| {
                     return rendered;
                 }
             }
@@ -377,7 +371,7 @@ pub const Raster = struct {
     /// FreeType handles (including COLRv0 and bitmap strikes).
     fn rasterizeColor(
         self: *Raster,
-        font_id: u32,
+        entry: *FaceEntry,
         glyph_id: u16,
         font_size: f32,
         weight: u16,
@@ -385,9 +379,6 @@ pub const Raster = struct {
         y_offset: f32,
         flags: glyph_cache.CacheKeyFlags,
     ) ?raster_ft.Rendered {
-        const entry = for (self.faces.items) |*candidate| {
-            if (candidate.font_id == font_id) break candidate;
-        } else return null;
         if (entry.color_font == null and !entry.color_font_failed) {
             const blob = entry.blob orelse return null;
             entry.color_font = color_raster.Font.create(blob.bytes, entry.index);

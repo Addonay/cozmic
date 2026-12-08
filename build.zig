@@ -164,6 +164,7 @@ pub fn build(b: *std.Build) void {
     for ([_]struct { name: []const u8, src: []const u8 }{
         .{ .name = "bench-layout", .src = "benches/layout.zig" },
         .{ .name = "bench-shaping", .src = "benches/shaping.zig" },
+        .{ .name = "bench-decoration-toggle", .src = "benches/decoration_toggle.zig" },
     }) |bench| {
         const bench_exe = b.addExecutable(.{
             .name = bench.name,

@@ -112,6 +112,24 @@ pub const LayoutRun = struct {
         var range_opt: ?Highlight = null;
         for (self.glyphs) |glyph| {
             const cluster = self.text[glyph.start..glyph.end];
+            if (cluster.len == 1) {
+                const selected = (cursor_start.line != self.line_i or glyph.end > cursor_start.index) and
+                    (cursor_end.line != self.line_i or glyph.start < cursor_end.index);
+                if (selected) {
+                    if (range_opt) |r| {
+                        range_opt = .{
+                            .x = @min(r.x, glyph.x),
+                            .width = @max(r.x + r.width, glyph.x + glyph.w) - @min(r.x, glyph.x),
+                        };
+                    } else {
+                        range_opt = .{ .x = glyph.x, .width = glyph.w };
+                    }
+                } else if (range_opt) |r| {
+                    range_opt = null;
+                    if (r.width > 0) try out.append(allocator, r);
+                }
+                continue;
+            }
             const total: f32 = @floatFromInt(@max(unicode_mod.countGraphemes(cluster), 1));
             const c_w = glyph.w / total;
             var c_x = glyph.x;
@@ -1145,6 +1163,14 @@ pub const Buffer = struct {
                     if (x >= glyph.x and x <= glyph.x + glyph.w) {
                         new_glyph = glyph_i;
                         const cluster = run.text[glyph.start..glyph.end];
+                        if (cluster.len == 1) {
+                            const right_half = x >= glyph.x + glyph.w / 2.0;
+                            if (right_half != glyphIsRtl(glyph)) {
+                                new_char = 1;
+                                new_affinity = .before;
+                            }
+                            break;
+                        }
                         const total: f32 = @floatFromInt(@max(unicode_mod.countGraphemes(cluster), 1));
                         var egc_x = glyph.x;
                         const egc_w = glyph.w / total;
