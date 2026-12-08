@@ -79,6 +79,8 @@ pub const Blob = struct {
             .heap => |bytes| allocator.free(bytes),
             .mapped => |mm| {
                 var map = mm;
+                blob_io_mutex.lock();
+                defer blob_io_mutex.unlock();
                 map.destroy(io());
             },
         }
@@ -90,11 +92,16 @@ pub const Blob = struct {
 pub const OpenError = std.mem.Allocator.Error || error{FontUnavailable};
 
 var cache_mutex: dynload.Mutex = .{};
+var blob_io_mutex: dynload.Mutex = .{};
 var cache_head: ?*Blob = null;
 
+fn sameAllocator(a: std.mem.Allocator, b: std.mem.Allocator) bool {
+    return a.ptr == b.ptr and a.vtable == b.vtable;
+}
+
 /// Lazy font reads have no caller-provided `Io` (see `shape_hb`), so they go
-/// through the process-wide single-threaded instance. Callers serialize file
-/// access with `dynload.source_io_mutex`.
+/// through the process-wide single-threaded instance, serialized by
+/// `blob_io_mutex` across both `open` and `Blob.destroy`.
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
@@ -108,7 +115,9 @@ pub fn open(allocator: std.mem.Allocator, path: []const u8) OpenError!*Blob {
         defer cache_mutex.unlock();
         var it = cache_head;
         while (it) |blob| : (it = blob.next) {
-            if (std.mem.eql(u8, blob.path.?, path)) return blob.retain();
+            if (sameAllocator(blob.allocator, allocator) and std.mem.eql(u8, blob.path.?, path)) {
+                return blob.retain();
+            }
         }
     }
 
@@ -117,15 +126,19 @@ pub fn open(allocator: std.mem.Allocator, path: []const u8) OpenError!*Blob {
     const blob = try allocator.create(Blob);
     errdefer allocator.destroy(blob);
 
-    const file = std.Io.Dir.cwd().openFile(io(), path, .{}) catch return error.FontUnavailable;
-    defer file.close(io());
-    const len = file.length(io()) catch return error.FontUnavailable;
-    if (len == 0 or len > MAX_BYTES) return error.FontUnavailable;
-    const mm = file.createMemoryMap(io(), .{
-        .len = @intCast(len),
-        .protection = .{ .read = true },
-        .populate = false,
-    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.FontUnavailable;
+    const mm = blk: {
+        blob_io_mutex.lock();
+        defer blob_io_mutex.unlock();
+        const file = std.Io.Dir.cwd().openFile(io(), path, .{}) catch return error.FontUnavailable;
+        defer file.close(io());
+        const len = file.length(io()) catch return error.FontUnavailable;
+        if (len == 0 or len > MAX_BYTES) return error.FontUnavailable;
+        break :blk file.createMemoryMap(io(), .{
+            .len = @intCast(len),
+            .protection = .{ .read = true },
+            .populate = false,
+        }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.FontUnavailable;
+    };
     blob.* = .{
         .allocator = allocator,
         .bytes = mm.memory,
@@ -133,19 +146,25 @@ pub fn open(allocator: std.mem.Allocator, path: []const u8) OpenError!*Blob {
         .path = key,
     };
 
-    cache_mutex.lock();
-    defer cache_mutex.unlock();
-    // Another thread may have mapped the same path meanwhile; keep theirs.
-    var it = cache_head;
-    while (it) |existing| : (it = existing.next) {
-        if (std.mem.eql(u8, existing.path.?, path)) {
-            blob.destroy();
-            return existing.retain();
+    var loser: ?*Blob = null;
+    const winner: *Blob = blk: {
+        cache_mutex.lock();
+        defer cache_mutex.unlock();
+        // Another thread may have mapped the same path meanwhile; keep theirs.
+        var it = cache_head;
+        while (it) |existing| : (it = existing.next) {
+            if (sameAllocator(existing.allocator, allocator) and std.mem.eql(u8, existing.path.?, path)) {
+                loser = blob;
+                break :blk existing.retain();
+            }
         }
-    }
-    blob.next = cache_head;
-    cache_head = blob;
-    return blob;
+        blob.next = cache_head;
+        cache_head = blob;
+        break :blk blob;
+    };
+    // Unmap outside `cache_mutex` so syscalls never stall concurrent lookups.
+    if (loser) |drop| drop.destroy();
+    return winner;
 }
 
 /// Caller holds `cache_mutex`.

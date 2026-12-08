@@ -583,6 +583,12 @@ pub const Backend = struct {
         errdefer font.destroy();
         font.setOtFuncs();
         font.setScale(upem, upem);
+        // Apply FreeType-packed named instance index when present (bits 16..31,
+        // 1-based; HarfBuzz's `hb_font_set_var_named_instance` is 0-based).
+        const named_instance = index >> 16;
+        if (named_instance != 0) {
+            hb.c.hb_font_set_var_named_instance(font.handle, @intCast(named_instance - 1));
+        }
 
         // Scale read-back doubles as an ABI smoke test for set/get scale.
         var x_scale: c_int = 0;
@@ -605,11 +611,21 @@ pub const Backend = struct {
             ascent_units = @floatFromInt(extents.ascender);
         }
 
+        // Populate `monospace_width` (space advance in EM) for lazily loaded
+        // monospace fonts so `match_mono_width` scaling works identically to
+        // eager faces.
+        if (entry.monospaced and entry.monospace_width == null) {
+            if (font.getNominalGlyph(' ')) |space_gid| {
+                const space_adv = hb.c.hb_font_get_glyph_h_advance(font.handle, space_gid);
+                if (space_adv > 0) {
+                    entry.monospace_width = @as(f32, @floatFromInt(space_adv)) / upem_f;
+                }
+            }
+        }
+
         // Design-unit decoration metrics for `decorationMetrics`
-        // (shape.rs:710-731); defaults are only used when the sfnt parse
-        // failed (source == .defaults).
-        const sniffed = font_mod.sniffMetrics(bytes);
-        const has_face_metrics = sniffed.source == .sniffed;
+        // (shape.rs:710-731); defaults are only used when the table is absent.
+        const sniffed = font_mod.sniffMetricsIndex(bytes, collectionIndex(index));
 
         entry.face = face;
         entry.font = font;
@@ -618,11 +634,11 @@ pub const Backend = struct {
         entry.upem = upem;
         entry.ascent = ascent;
         entry.descent = descent;
-        entry.underline = if (has_face_metrics) .{
+        entry.underline = if (sniffed.has_underline) .{
             .offset = sniffed.metrics.underline_offset,
             .thickness = sniffed.metrics.underline_thickness,
         } else null;
-        entry.strikethrough = if (has_face_metrics) .{
+        entry.strikethrough = if (sniffed.has_strikeout) .{
             .offset = sniffed.metrics.strikeout_offset,
             .thickness = sniffed.metrics.strikeout_thickness,
         } else null;
@@ -900,11 +916,13 @@ fn applyWeight(entry: *FontEntry, weight: u16) void {
     // already-applied weight on each cmap/advance query or shape run would
     // destroy exactly the caches the next call wants to reuse.
     if (entry.applied_weight == weight) return;
-    var variation = hb.c.hb_variation_t{
-        .tag = hb.c.HB_TAG('w', 'g', 'h', 't'),
-        .value = @floatFromInt(weight),
-    };
-    hb.c.hb_font_set_variations(font.handle, &variation, 1);
+    // Use `hb_font_set_variation` (single-axis update) so named-instance
+    // coordinates on other axes (`wdth`, `slnt`, `ital`, `opsz`) are preserved.
+    hb.c.hb_font_set_variation(
+        font.handle,
+        hb.c.HB_TAG('w', 'g', 'h', 't'),
+        @floatFromInt(weight),
+    );
     entry.applied_weight = weight;
 }
 

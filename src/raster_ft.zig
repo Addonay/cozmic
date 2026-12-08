@@ -227,6 +227,12 @@ pub const Face = struct {
     /// Last weight applied through `setVariationWght`; the face keeps its
     /// design coordinates between loads, so equal requests are skipped.
     applied_wght: ?u16 = null,
+    /// Last pixel size applied via `setCharSize` (as `u32` bit pattern),
+    /// skipping redundant `FT_Set_Char_Size` calls across glyphs of the same run.
+    applied_size_bits: ?u32 = null,
+    /// Scale ratio `requested_font_size / selected_strike_px` when `setCharSize`
+    /// fell back to a fixed bitmap strike (CBDT/sbix); `1.0` for scalable faces.
+    strike_scale: f32 = 1.0,
 
     /// Raw C `FT_Face`, borrowed. For callers that need to hand the handle to
     /// other C libraries (e.g. HarfBuzz); prefer the methods below.
@@ -343,6 +349,8 @@ pub const Face = struct {
     /// degenerate 1x1 bitmaps.
     pub fn setPixelSizes(self: *Face, pixel_width: u32, pixel_height: u32) Error!void {
         if (pixel_width == 0 or pixel_height == 0) return error.InvalidPixelSize;
+        self.applied_size_bits = null;
+        self.strike_scale = 1.0;
         const code = c.FT_Set_Pixel_Sizes(self.handle.handle, pixel_width, pixel_height);
         if (code != c.FT_Err_Ok) return ftError(code);
     }
@@ -368,30 +376,35 @@ pub const Face = struct {
     /// cannot be satisfied at all is `error.InvalidPixelSize`.
     pub fn setCharSize(self: *Face, font_size: f32) Error!void {
         if (std.math.isNan(font_size) or font_size < 1.0 / 64.0) return error.InvalidPixelSize;
+        const size_bits: u32 = @bitCast(font_size);
+        if (self.applied_size_bits == size_bits) return;
         const v = @as(f64, font_size) * 64.0;
         const max_f: f64 = @floatFromInt(@divTrunc(std.math.maxInt(c_long), 64));
         if (v > max_f) return error.InvalidPixelSize;
         const size: c_long = @intFromFloat(@round(v));
         const code = c.FT_Set_Char_Size(self.handle.handle, size, size, 72, 72);
-        if (code == c.FT_Err_Ok) return;
+        if (code == c.FT_Err_Ok) {
+            self.applied_size_bits = size_bits;
+            self.strike_scale = 1.0;
+            return;
+        }
         if (!self.hasFixedSizes()) return ftError(code);
         // Non-scalable face: fall back to its nearest embedded strike. A
         // selection failure means the request cannot be satisfied at all
         // (`error.InvalidPixelSize`), but OOM must stay transient/retryable
         // instead of being absorbed into that permanent error.
-        self.selectClosestFixedSize(font_size) catch |err| {
+        const strike_px = self.selectClosestFixedSize(font_size) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return error.InvalidPixelSize;
         };
+        self.applied_size_bits = size_bits;
+        self.strike_scale = if (strike_px > 0) font_size / strike_px else 1.0;
     }
 
     /// `FT_Select_Size` the fixed strike whose nominal `FT_Bitmap_Size.size`
-    /// is closest to `font_size` pixels. `size` is in 26.6 fractional points
-    /// (1 point == 1 pixel at this module's fixed 72 dpi), so the comparison
-    /// is done against `font_size * 64`. Falls back to the first strike when
-    /// comparisons are degenerate; `error.InvalidPixelSize` when the face
-    /// lists no usable strike.
-    fn selectClosestFixedSize(self: *Face, font_size: f32) Error!void {
+    /// is closest to `font_size` pixels, returning the selected strike's
+    /// nominal size in pixels.
+    fn selectClosestFixedSize(self: *Face, font_size: f32) Error!f32 {
         const rec = self.handle.handle;
         const count = rec.*.num_fixed_sizes;
         const sizes = rec.*.available_sizes;
@@ -400,14 +413,18 @@ pub const Face = struct {
         const n: usize = @intCast(count);
         var best_index: i32 = 0;
         var best_distance = std.math.inf(f64);
+        var best_size_26_6: f64 = target;
         for (sizes[0..n], 0..) |strike, i| {
-            const distance = @abs(@as(f64, @floatFromInt(strike.size)) - target);
+            const strike_size: f64 = @floatFromInt(strike.size);
+            const distance = @abs(strike_size - target);
             if (distance < best_distance) {
                 best_distance = distance;
                 best_index = @intCast(i);
+                best_size_26_6 = strike_size;
             }
         }
         self.handle.selectSize(best_index) catch |err| return wrapperError(err);
+        return @floatCast(best_size_26_6 / 64.0);
     }
 
     /// `loadRenderFlags` plus the cache key's fractional subpixel offset and
@@ -481,7 +498,9 @@ pub const Face = struct {
             const render_code = c.FT_Render_Glyph(slot, @intCast(c.FT_RENDER_MODE_NORMAL));
             if (render_code != c.FT_Err_Ok) return ftError(render_code);
         }
-        return snapshot(slot);
+        var out = try snapshot(slot);
+        out.strike_scale = self.strike_scale;
+        return out;
     }
 
     /// Decompose this glyph's outline into pixel-space, y-up path commands —
@@ -504,17 +523,26 @@ pub const Face = struct {
         font_size: f32,
         fake_italic: bool,
     ) Error!?[]swash_cache_mod.OutlineCommand {
+        return self.outlineCommandsWithHinting(alloc, glyph, font_size, fake_italic, false);
+    }
+
+    pub fn outlineCommandsWithHinting(
+        self: *Face,
+        alloc: std.mem.Allocator,
+        glyph: u32,
+        font_size: f32,
+        fake_italic: bool,
+        hinted: bool,
+    ) Error!?[]swash_cache_mod.OutlineCommand {
         try self.setCharSize(font_size);
         const no_bitmap: c_int = @intCast(c.FT_LOAD_NO_BITMAP);
-        const load_flags: c_int = FT_LOAD_DEFAULT | FT_LOAD_NO_HINTING | no_bitmap;
+        var load_flags: c_int = FT_LOAD_DEFAULT | no_bitmap;
+        if (!hinted) load_flags |= FT_LOAD_NO_HINTING;
         const code = c.FT_Load_Glyph(self.handle.handle, glyph, load_flags);
         if (code != c.FT_Err_Ok) return null; // no outline to give (upstream None)
         const slot = self.handle.handle.*.glyph;
         if (slot == null) return null;
-        // Embedded bitmap strikes and color-only glyphs have no vector data
-        // (upstream additionally probes swash's color-outline source; that
-        // COLR path is not decomposed here yet — documented divergence).
-        if (slot.*.format == FT_GLYPH_FORMAT_BITMAP) return null;
+        if (slot.*.format != @as(c_uint, @intCast(c.FT_GLYPH_FORMAT_OUTLINE))) return null;
         var list: std.ArrayList(swash_cache_mod.OutlineCommand) = .empty;
         errdefer list.deinit(alloc);
         var ctx = DecomposeCtx{ .list = &list, .alloc = alloc, .fake_italic = fake_italic };
@@ -527,6 +555,9 @@ pub const Face = struct {
         const dec = c.FT_Outline_Decompose(&slot.*.outline, &funcs, &ctx);
         if (ctx.oom) return error.OutOfMemory;
         if (dec != c.FT_Err_Ok) return null; // errdefer frees the partial list
+        if (ctx.contour_open) {
+            try list.append(alloc, .close);
+        }
         return try list.toOwnedSlice(alloc);
     }
 
@@ -563,6 +594,11 @@ pub const Face = struct {
         // Fast path: the face keeps its coordinates between loads, so a
         // repeated request for the same weight is a no-op.
         if (self.applied_wght != null and self.applied_wght.? == weight) return;
+        // Static faces have no variation axes; avoid `FT_Get_MM_Var` entirely.
+        if ((self.handle.handle.*.face_flags & c.FT_FACE_FLAG_MULTIPLE_MASTERS) == 0) {
+            self.applied_wght = weight;
+            return;
+        }
 
         // Resolve the library before obtaining the MM description, so a null
         // handle cannot leak it.
@@ -570,11 +606,7 @@ pub const Face = struct {
 
         var mmvar_c: [*c]c.FT_MM_Var = null;
         const get_code = c.FT_Get_MM_Var(self.handle.handle, &mmvar_c);
-        // No `fvar`/MM data (the common static-font case): nothing to vary.
         if (get_code != c.FT_Err_Ok) {
-            // Allocation failure is transient: propagating it keeps the
-            // weight uncached so the next call can retry, instead of
-            // silently freezing the face at its default coordinates.
             if (get_code == c.FT_Err_Out_Of_Memory) return error.OutOfMemory;
             self.applied_wght = weight;
             return;
@@ -591,25 +623,36 @@ pub const Face = struct {
             return;
         }
 
-        // One coordinate per axis. `Face` owns no allocator and this is a
-        // transient C-bridge allocation (num_axes is tiny), so the C allocator
-        // is used and freed before returning.
-        const coords = std.heap.c_allocator.alloc(c.FT_Fixed, num_axes) catch
-            return error.OutOfMemory;
-        defer std.heap.c_allocator.free(coords);
+        // Keep typical variable fonts (1..16 axes) completely off the heap.
+        var stack_coords: [16]c.FT_Fixed = undefined;
+        var heap_coords: ?[]c.FT_Fixed = null;
+        defer if (heap_coords) |hc| std.heap.c_allocator.free(hc);
+        const coords: []c.FT_Fixed = if (num_axes <= stack_coords.len)
+            stack_coords[0..num_axes]
+        else blk: {
+            const hc = std.heap.c_allocator.alloc(c.FT_Fixed, num_axes) catch
+                return error.OutOfMemory;
+            heap_coords = hc;
+            break :blk hc;
+        };
+
+        // Read current design coordinates first so named-instance / non-wght
+        // axes (`wdth`, `slnt`, `ital`, `opsz`) are preserved instead of reset.
+        const got_existing = c.FT_Get_Var_Design_Coordinates(
+            self.handle.handle,
+            @intCast(num_axes),
+            coords.ptr,
+        ) == c.FT_Err_Ok;
 
         for (mmvar.axis[0..num_axes], coords) |axis, *coord| {
             if (axis.tag == WGHT_AXIS_TAG) {
-                // Axis bounds are 16.16. Clamp each bound into i32 range
-                // before shifting to 16.16, so corrupt `fvar` values cannot
-                // overflow the shift in safe builds.
                 const min_w: i64 = @max(@as(i64, axis.minimum >> 16), std.math.minInt(i32));
                 const max_w: i64 = @min(@as(i64, axis.maximum >> 16), std.math.maxInt(i32));
                 const lo = @min(min_w, max_w);
                 const hi = @max(min_w, max_w);
                 const clamped: i64 = std.math.clamp(@as(i64, weight), lo, hi);
                 coord.* = @intCast(clamped << 16);
-            } else {
+            } else if (!got_existing) {
                 coord.* = axis.def;
             }
         }
@@ -649,6 +692,7 @@ const DecomposeCtx = struct {
     list: *std.ArrayList(swash_cache_mod.OutlineCommand),
     alloc: std.mem.Allocator,
     fake_italic: bool,
+    contour_open: bool = false,
     /// Set instead of propagating through the C ABI: a callback can only
     /// abort with a nonzero code, which `outlineCommands` maps back to OOM.
     oom: bool = false,
@@ -660,7 +704,7 @@ const DecomposeCtx = struct {
         return .{ .x = x, .y = y };
     }
 
-    /// Returns0 on success, nonzero to abort the decomposition (OOM only).
+    /// Returns 0 on success, nonzero to abort the decomposition (OOM only).
     fn push(self: *DecomposeCtx, cmd: swash_cache_mod.OutlineCommand) c_int {
         self.list.append(self.alloc, cmd) catch {
             self.oom = true;
@@ -672,6 +716,10 @@ const DecomposeCtx = struct {
 
 fn decomposeMoveTo(to: [*c]const c.FT_Vector, user: ?*anyopaque) callconv(.c) c_int {
     const ctx: *DecomposeCtx = @ptrCast(@alignCast(user.?));
+    if (ctx.contour_open) {
+        if (ctx.push(.close) != 0) return 1;
+    }
+    ctx.contour_open = true;
     return ctx.push(.{ .move_to = ctx.point(to) });
 }
 
@@ -717,6 +765,9 @@ pub const Rendered = struct {
     /// Signed stride: positive = top row first (down flow), negative =
     /// bottom-up (up flow, `buffer` points at the bottom row).
     pitch: i32,
+    /// Scale ratio `requested_font_size / selected_strike_px` for non-scalable
+    /// embedded bitmap strikes (CBDT/sbix); `1.0` for scalable glyphs.
+    strike_scale: f32 = 1.0,
 
     /// Absolute row stride in bytes.
     pub fn stride(self: Rendered) usize {

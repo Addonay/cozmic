@@ -52,6 +52,7 @@ pub const FcResult = enum(c_int) {
 pub const FcConfig = opaque {};
 pub const FcPattern = opaque {};
 pub const FcObjectSet = opaque {};
+pub const FcRange = opaque {};
 
 /// `FcFontSet` as declared in fontconfig's public header (stable ABI).
 ///
@@ -75,6 +76,9 @@ pub const FC_SPACING: [*:0]const u8 = "spacing";
 pub const FC_FILE: [*:0]const u8 = "file";
 pub const FC_INDEX: [*:0]const u8 = "index";
 pub const FC_POSTSCRIPT_NAME: [*:0]const u8 = "postscriptname";
+pub const FC_VARIABLE: [*:0]const u8 = "variable";
+pub const FC_OUTLINE: [*:0]const u8 = "outline";
+pub const FC_COLOR: [*:0]const u8 = "color";
 
 // Weight constants (`FC_WEIGHT_*`, fontconfig.h).
 pub const FC_WEIGHT_THIN: c_int = 0;
@@ -137,6 +141,10 @@ pub const Face = struct {
     /// 0 normal / 1 italic / 2 oblique.
     style: u8,
     monospaced: bool,
+    /// Variable `wght` axis bounds (OS/2 1..1000) when fontconfig reports a
+    /// weight range or `FC_VARIABLE = true`; `null` for static faces.
+    variable_wght_min: ?u16 = null,
+    variable_wght_max: ?u16 = null,
 
     pub fn deinit(self: *Face, allocator: std.mem.Allocator) void {
         allocator.free(self.path);
@@ -263,8 +271,12 @@ const FcFontSetDestroyFn = *const fn (*FcFontSet) callconv(.c) void;
 const FcPatternGetStringFn = *const fn (*FcPattern, [*:0]const u8, c_int, *?[*:0]const FcChar8) callconv(.c) FcResult;
 const FcPatternGetIntegerFn = *const fn (*FcPattern, [*:0]const u8, c_int, *c_int) callconv(.c) FcResult;
 
-/// Resolved function pointers. `load` is all-or-nothing so a partially
-/// initialized API can never be used.
+const FcPatternGetBoolFn = *const fn (?*const FcPattern, [*:0]const u8, c_int, *FcBool) callconv(.c) FcResult;
+const FcPatternGetRangeFn = *const fn (?*const FcPattern, [*:0]const u8, c_int, *?*FcRange) callconv(.c) FcResult;
+const FcRangeGetDoubleFn = *const fn (?*const FcRange, *f64, *f64) callconv(.c) FcBool;
+
+/// Resolved function pointers. Core lookups are all-or-nothing; newer
+/// fontconfig range/bool entry points are optional so older libraries still load.
 const Api = struct {
     init_load_config_and_fonts: FcInitLoadConfigAndFontsFn,
     config_destroy: FcConfigDestroyFn,
@@ -277,6 +289,9 @@ const Api = struct {
     font_set_destroy: FcFontSetDestroyFn,
     pattern_get_string: FcPatternGetStringFn,
     pattern_get_integer: FcPatternGetIntegerFn,
+    pattern_get_bool: ?FcPatternGetBoolFn = null,
+    pattern_get_range: ?FcPatternGetRangeFn = null,
+    range_get_double: ?FcRangeGetDoubleFn = null,
 
     fn load(lib: *std.DynLib) ?Api {
         return .{
@@ -291,6 +306,9 @@ const Api = struct {
             .font_set_destroy = lib.lookup(FcFontSetDestroyFn, "FcFontSetDestroy") orelse return null,
             .pattern_get_string = lib.lookup(FcPatternGetStringFn, "FcPatternGetString") orelse return null,
             .pattern_get_integer = lib.lookup(FcPatternGetIntegerFn, "FcPatternGetInteger") orelse return null,
+            .pattern_get_bool = lib.lookup(FcPatternGetBoolFn, "FcPatternGetBool"),
+            .pattern_get_range = lib.lookup(FcPatternGetRangeFn, "FcPatternGetRange"),
+            .range_get_double = lib.lookup(FcRangeGetDoubleFn, "FcRangeGetDouble"),
         };
     }
 };
@@ -398,6 +416,9 @@ pub const Fontconfig = struct {
             FC_FILE,
             FC_INDEX,
             FC_POSTSCRIPT_NAME,
+            FC_VARIABLE,
+            FC_OUTLINE,
+            FC_COLOR,
         }) |object| {
             if (api.object_set_add(objects, object) == 0) return error.OutOfMemory;
         }
@@ -444,6 +465,18 @@ pub const Fontconfig = struct {
     fn faceFromPattern(self: *Fontconfig, allocator: std.mem.Allocator, pattern: *FcPattern) !Face {
         const api = &self.api;
 
+        // Skip legacy non-outline, non-color bitmap fonts (e.g. PCF/BDF X11
+        // bitmaps) while keeping color bitmap emoji (CBDT/sbix have color=true).
+        if (api.pattern_get_bool) |get_bool| {
+            var outline: FcBool = 1;
+            var color: FcBool = 0;
+            const has_outline = get_bool(pattern, FC_OUTLINE, 0, &outline) == .FcResultMatch;
+            const has_color = get_bool(pattern, FC_COLOR, 0, &color) == .FcResultMatch;
+            if (has_outline and outline == 0 and (!has_color or color == 0)) {
+                return error.FontconfigFaceMissingPath;
+            }
+        }
+
         var path_raw: ?[*:0]const FcChar8 = null;
         if (api.pattern_get_string(pattern, FC_FILE, 0, &path_raw) != .FcResultMatch) {
             return error.FontconfigFaceMissingPath;
@@ -488,15 +521,56 @@ pub const Fontconfig = struct {
         const post = try allocator.dupe(u8, post_src);
         errdefer allocator.free(post);
 
+        var weight_os2: u16 = 400;
+        var var_min: ?u16 = null;
+        var var_max: ?u16 = null;
+        var weight_int: c_int = FC_WEIGHT_REGULAR;
+        const w_res = api.pattern_get_integer(pattern, FC_WEIGHT, 0, &weight_int);
+        if (w_res == .FcResultMatch) {
+            weight_os2 = weightToOs2(weight_int);
+        } else if (w_res == .FcResultTypeMismatch) {
+            if (api.pattern_get_range) |get_range| {
+                if (api.range_get_double) |range_double| {
+                    var range: ?*FcRange = null;
+                    if (get_range(pattern, FC_WEIGHT, 0, &range) == .FcResultMatch) {
+                        if (range) |r| {
+                            var lo: f64 = 0;
+                            var hi: f64 = 0;
+                            if (range_double(r, &lo, &hi) != 0 and std.math.isFinite(lo) and std.math.isFinite(hi)) {
+                                const lo_c: c_int = std.math.lossyCast(c_int, @round(lo));
+                                const hi_c: c_int = std.math.lossyCast(c_int, @round(hi));
+                                const w_lo = weightToOs2(lo_c);
+                                const w_hi = weightToOs2(hi_c);
+                                var_min = @min(w_lo, w_hi);
+                                var_max = @max(w_lo, w_hi);
+                                weight_os2 = std.math.clamp(@as(u16, 400), var_min.?, var_max.?);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (var_min == null) {
+            if (api.pattern_get_bool) |get_bool| {
+                var is_var: FcBool = 0;
+                if (get_bool(pattern, FC_VARIABLE, 0, &is_var) == .FcResultMatch and is_var != 0) {
+                    var_min = 1;
+                    var_max = 1000;
+                }
+            }
+        }
+
         return .{
             .path = path,
             .index = faceIndexFromFc(patternInteger(api, pattern, FC_INDEX, 0)),
             .families = try families.toOwnedSlice(allocator),
             .post_script_name = post,
-            .weight = weightToOs2(patternInteger(api, pattern, FC_WEIGHT, FC_WEIGHT_REGULAR)),
+            .weight = weight_os2,
             .stretch = stretchFromFc(patternInteger(api, pattern, FC_WIDTH, FC_WIDTH_NORMAL)),
             .style = styleFromSlant(patternInteger(api, pattern, FC_SLANT, FC_SLANT_ROMAN)),
             .monospaced = patternInteger(api, pattern, FC_SPACING, FC_PROPORTIONAL) >= FC_MONO,
+            .variable_wght_min = var_min,
+            .variable_wght_max = var_max,
         };
     }
 };

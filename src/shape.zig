@@ -2279,15 +2279,15 @@ pub const ShapeLine = struct {
         end: WordGlyphPos,
         width: f32,
         blanks: u32,
-    ) void {
+    ) ShapeError!void {
         // Verbatim from shape.rs:1674-1696.
         if (end.word == start.word and end.glyph == start.glyph) return;
-        vl.ranges.append(alloc, .{
+        try vl.ranges.append(alloc, .{
             .span = span_index,
             .start = start,
             .end = end,
             .level = self.spans[span_index].level,
-        }) catch return;
+        });
         vl.w += width;
         vl.spaces += blanks;
     }
@@ -2433,11 +2433,11 @@ pub const ShapeLine = struct {
                     const fit = fitGlyphs(word, font_size, start, span_index, word_idx, congruent, total_w + word_range_width, available, word_forward);
                     if (word_forward) {
                         if (span_index == start.span and !congruent) {
-                            self.addToVisualLine(alloc, vl, span_index, .{ .word = 0, .glyph = 0 }, .{ .word = word_idx, .glyph = fit.end }, word_range_width + fit.w, blanks);
+                            try self.addToVisualLine(alloc, vl, span_index, .{ .word = 0, .glyph = 0 }, .{ .word = word_idx, .glyph = fit.end }, word_range_width + fit.w, blanks);
                         } else if (span_index == start.span) {
-                            self.addToVisualLine(alloc, vl, span_index, start.wordGlyphPos(), .{ .word = word_idx, .glyph = fit.end }, word_range_width + fit.w, blanks);
+                            try self.addToVisualLine(alloc, vl, span_index, start.wordGlyphPos(), .{ .word = word_idx, .glyph = fit.end }, word_range_width + fit.w, blanks);
                         } else {
-                            self.addToVisualLine(alloc, vl, span_index, .{ .word = 0, .glyph = 0 }, .{ .word = word_idx, .glyph = fit.end }, word_range_width + fit.w, blanks);
+                            try self.addToVisualLine(alloc, vl, span_index, .{ .word = 0, .glyph = 0 }, .{ .word = word_idx, .glyph = fit.end }, word_range_width + fit.w, blanks);
                         }
                     } else {
                         // Verbatim cap for incongruent-forward continuations
@@ -2446,7 +2446,7 @@ pub const ShapeLine = struct {
                             start.wordGlyphPos()
                         else
                             .{ .word = span.words.len, .glyph = 0 };
-                        self.addToVisualLine(alloc, vl, span_index, .{ .word = word_idx, .glyph = fit.end }, range_end, word_range_width + fit.w, blanks);
+                        try self.addToVisualLine(alloc, vl, span_index, .{ .word = word_idx, .glyph = fit.end }, range_end, word_range_width + fit.w, blanks);
                     }
                     vl.ellipsized = true;
                     break :outer;
@@ -2458,9 +2458,9 @@ pub const ShapeLine = struct {
                 // Backward-only commit at the starting point (shape.rs:1925-1949).
                 if (direction == .backward and word_idx == start.word and span_index == start.span) {
                     if (word_forward) {
-                        self.addToVisualLine(alloc, vl, span_index, .{ .word = 0, .glyph = 0 }, start.wordGlyphPos(), word_range_width, blanks);
+                        try self.addToVisualLine(alloc, vl, span_index, .{ .word = 0, .glyph = 0 }, start.wordGlyphPos(), word_range_width, blanks);
                     } else {
-                        self.addToVisualLine(alloc, vl, span_index, start.wordGlyphPos(), .{ .word = span.words.len, .glyph = 0 }, word_range_width, blanks);
+                        try self.addToVisualLine(alloc, vl, span_index, start.wordGlyphPos(), .{ .word = span.words.len, .glyph = 0 }, word_range_width, blanks);
                     }
                     break :outer;
                 }
@@ -2470,14 +2470,14 @@ pub const ShapeLine = struct {
             // Tail commit, verbatim from shape.rs:1952-1983.
             if (congruent) {
                 if (span_index == start.span) {
-                    self.addToVisualLine(alloc, vl, span_index, start.wordGlyphPos(), .{ .word = span.words.len, .glyph = 0 }, word_range_width, blanks);
+                    try self.addToVisualLine(alloc, vl, span_index, start.wordGlyphPos(), .{ .word = span.words.len, .glyph = 0 }, word_range_width, blanks);
                 } else {
-                    self.addToVisualLine(alloc, vl, span_index, .{ .word = 0, .glyph = 0 }, .{ .word = span.words.len, .glyph = 0 }, word_range_width, blanks);
+                    try self.addToVisualLine(alloc, vl, span_index, .{ .word = 0, .glyph = 0 }, .{ .word = span.words.len, .glyph = 0 }, word_range_width, blanks);
                 }
             } else if (span_index == start.span and (start.word != 0 or start.glyph != 0)) {
-                self.addToVisualLine(alloc, vl, span_index, .{ .word = 0, .glyph = 0 }, start.wordGlyphPos(), word_range_width, blanks);
+                try self.addToVisualLine(alloc, vl, span_index, .{ .word = 0, .glyph = 0 }, start.wordGlyphPos(), word_range_width, blanks);
             } else {
-                self.addToVisualLine(alloc, vl, span_index, .{ .word = 0, .glyph = 0 }, .{ .word = span.words.len, .glyph = 0 }, word_range_width, blanks);
+                try self.addToVisualLine(alloc, vl, span_index, .{ .word = 0, .glyph = 0 }, .{ .word = span.words.len, .glyph = 0 }, word_range_width, blanks);
             }
         }
 
@@ -2719,7 +2719,7 @@ pub const ShapeLine = struct {
                                 (wrap == .word_or_glyph and word_width > limit))
                             {
                                 if (word_range_width > 0 and wrap == .word_or_glyph and word_width > limit) {
-                                    self.addToVisualLine(alloc, &current, span_index, .{ .word = i + 1, .glyph = 0 }, fitting_start, word_range_width, blanks);
+                                    try self.addToVisualLine(alloc, &current, span_index, .{ .word = i + 1, .glyph = 0 }, fitting_start, word_range_width, blanks);
                                     try pushVisualLine(alloc, &visual_lines, &cached, &current);
                                     blanks = 0;
                                     word_range_width = 0;
@@ -2735,7 +2735,7 @@ pub const ShapeLine = struct {
                                     if (current.w + (word_range_width + gw) <= limit) {
                                         word_range_width += gw;
                                     } else {
-                                        self.addToVisualLine(alloc, &current, span_index, .{ .word = i, .glyph = gi + 1 }, fitting_start, word_range_width, blanks);
+                                        try self.addToVisualLine(alloc, &current, span_index, .{ .word = i, .glyph = gi + 1 }, fitting_start, word_range_width, blanks);
                                         try pushVisualLine(alloc, &visual_lines, &cached, &current);
                                         blanks = 0;
                                         word_range_width = gw;
@@ -2750,9 +2750,9 @@ pub const ShapeLine = struct {
                                     const trailing = (i + 1 < span.words.len) and span.words[i + 1].blank;
                                     if (trailing) {
                                         blanks -|= 1;
-                                        self.addToVisualLine(alloc, &current, span_index, .{ .word = i + 2, .glyph = 0 }, fitting_start, width_before_last_blank, blanks);
+                                        try self.addToVisualLine(alloc, &current, span_index, .{ .word = i + 2, .glyph = 0 }, fitting_start, width_before_last_blank, blanks);
                                     } else {
-                                        self.addToVisualLine(alloc, &current, span_index, .{ .word = i + 1, .glyph = 0 }, fitting_start, word_range_width, blanks);
+                                        try self.addToVisualLine(alloc, &current, span_index, .{ .word = i + 1, .glyph = 0 }, fitting_start, word_range_width, blanks);
                                     }
                                 }
                                 if (current.ranges.items.len > 0) {
@@ -2772,7 +2772,7 @@ pub const ShapeLine = struct {
                                 }
                             }
                         }
-                        self.addToVisualLine(alloc, &current, span_index, .{ .word = 0, .glyph = 0 }, fitting_start, word_range_width, blanks);
+                        try self.addToVisualLine(alloc, &current, span_index, .{ .word = 0, .glyph = 0 }, fitting_start, word_range_width, blanks);
                     } else {
                         // Congruent walk (shape.rs:2599-2776).
                         var fitting_start = WordGlyphPos{ .word = 0, .glyph = 0 };
@@ -2791,7 +2791,7 @@ pub const ShapeLine = struct {
                                 (wrap == .word_or_glyph and word_width > limit))
                             {
                                 if (word_range_width > 0 and wrap == .word_or_glyph and word_width > limit) {
-                                    self.addToVisualLine(alloc, &current, span_index, fitting_start, .{ .word = i, .glyph = 0 }, word_range_width, blanks);
+                                    try self.addToVisualLine(alloc, &current, span_index, fitting_start, .{ .word = i, .glyph = 0 }, word_range_width, blanks);
                                     try pushVisualLine(alloc, &visual_lines, &cached, &current);
                                     blanks = 0;
                                     word_range_width = 0;
@@ -2805,7 +2805,7 @@ pub const ShapeLine = struct {
                                     if (current.w + (word_range_width + gw) <= limit) {
                                         word_range_width += gw;
                                     } else {
-                                        self.addToVisualLine(alloc, &current, span_index, fitting_start, .{ .word = i, .glyph = gi }, word_range_width, blanks);
+                                        try self.addToVisualLine(alloc, &current, span_index, fitting_start, .{ .word = i, .glyph = gi }, word_range_width, blanks);
                                         try pushVisualLine(alloc, &visual_lines, &cached, &current);
                                         blanks = 0;
                                         word_range_width = gw;
@@ -2820,9 +2820,9 @@ pub const ShapeLine = struct {
                                     const trailing = i > 0 and span.words[i - 1].blank;
                                     if (trailing) {
                                         blanks -|= 1;
-                                        self.addToVisualLine(alloc, &current, span_index, fitting_start, .{ .word = i - 1, .glyph = 0 }, width_before_last_blank, blanks);
+                                        try self.addToVisualLine(alloc, &current, span_index, fitting_start, .{ .word = i - 1, .glyph = 0 }, width_before_last_blank, blanks);
                                     } else {
-                                        self.addToVisualLine(alloc, &current, span_index, fitting_start, .{ .word = i, .glyph = 0 }, word_range_width, blanks);
+                                        try self.addToVisualLine(alloc, &current, span_index, fitting_start, .{ .word = i, .glyph = 0 }, word_range_width, blanks);
                                     }
                                 }
                                 if (current.ranges.items.len > 0) {
@@ -2845,7 +2845,7 @@ pub const ShapeLine = struct {
                                 }
                             }
                         }
-                        self.addToVisualLine(alloc, &current, span_index, fitting_start, .{ .word = span.words.len, .glyph = 0 }, word_range_width, blanks);
+                        try self.addToVisualLine(alloc, &current, span_index, fitting_start, .{ .word = span.words.len, .glyph = 0 }, word_range_width, blanks);
                     }
                 }
             }
@@ -3064,13 +3064,13 @@ const EmitCtx = struct {
                 }
                 for (word.glyphs[lo..hi]) |*glyph| {
                     const size = if (glyph.metrics_opt) |m| m.font_size else self.font_size;
-                    const match_em = if (self.match_mono_width) |w| w / self.font_size else null;
+                    const match_em = if (self.match_mono_width) |w| w / size else null;
                     var glyph_size = size;
                     if (match_em) |mem_w| {
                         if (glyph.mono_width) |gw| {
                             if (gw != mem_w) {
                                 const factor = gw / mem_w;
-                                glyph_size = @max(@round(factor), 1.0) / factor * self.font_size;
+                                glyph_size = @max(@round(factor), 1.0) / factor * size;
                             }
                         }
                     }

@@ -972,7 +972,7 @@ pub const UndoStack = struct {
     }
 
     pub fn currentCommandIndex(self: *const UndoStack) ?usize {
-        if (self.past.items.len == 0 and self.future.items.len == 0) return null;
+        if (self.past.items.len == 0) return null;
         return self.past.items.len;
     }
 
@@ -1933,10 +1933,7 @@ pub const ViEditor = struct {
     }
 
     pub fn savePoint(self: *ViEditor) void {
-        self.save_pivot = self.commands.currentCommandIndex() orelse 0;
-        // Wrap in Some (reference uses unwrap_or_default then Some).
-        // currentCommandIndex already returns null only for a fresh stack;
-        // mapping null -> 0 then Some matches `Some(unwrap_or_default())`.
+        self.save_pivot = self.commands.currentCommandIndex();
         self.changed = false;
     }
 

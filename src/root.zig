@@ -153,6 +153,8 @@ test {
     _ = @import("backend_probe.zig");
     _ = @import("raster_ft.zig");
     _ = @import("shape_hb.zig");
+    _ = @import("font_parse.zig");
+    _ = @import("types.zig");
 }
 
 // The `zig init` template helpers (`printAnotherMessage`, `add`) and the

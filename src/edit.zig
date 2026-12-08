@@ -202,6 +202,10 @@ pub const History = struct {
     redo_stack: std.ArrayList(Change) = .empty,
     /// Oldest steps are dropped beyond this many.
     limit: usize = 1000,
+    /// Undo-stack depth corresponding to the last saved state, or `null` if
+    /// the saved state is no longer reachable (e.g. overwritten on a new edit
+    /// after undoing past the save point, or evicted by `limit`).
+    save_point: ?usize = 0,
 
     pub fn init(allocator: Allocator) History {
         return .{ .allocator = allocator };
@@ -220,6 +224,23 @@ pub const History = struct {
         stack.clearRetainingCapacity();
     }
 
+    /// Clear all recorded undo/redo history and reset the save point.
+    pub fn clear(self: *History) void {
+        clearStack(self.allocator, &self.undo_stack);
+        clearStack(self.allocator, &self.redo_stack);
+        self.save_point = 0;
+    }
+
+    /// Mark the current undo position as clean (saved).
+    pub fn markSaved(self: *History) void {
+        self.save_point = self.undo_stack.items.len;
+    }
+
+    /// Returns true when the current state differs from the last save point.
+    pub fn isModified(self: *const History) bool {
+        return self.save_point != self.undo_stack.items.len;
+    }
+
     /// Record a finished change as one undo step, taking ownership of it.
     /// Empty changes are dropped. A new step discards the redo stack.
     pub fn push(self: *History, change: Change) Allocator.Error!void {
@@ -230,11 +251,20 @@ pub const History = struct {
         }
         if (self.limit == 0) {
             owned.deinit(self.allocator);
+            self.save_point = null;
             return;
+        }
+        if (self.save_point) |sp| {
+            // If we undid past the save point, pushing a new branch makes the
+            // saved state unreachable.
+            if (sp > self.undo_stack.items.len) self.save_point = null;
         }
         if (self.undo_stack.items.len >= self.limit) {
             var oldest = self.undo_stack.orderedRemove(0);
             oldest.deinit(self.allocator);
+            if (self.save_point) |sp| {
+                self.save_point = if (sp == 0) null else sp - 1;
+            }
         }
         self.undo_stack.append(self.allocator, owned) catch |err| {
             owned.deinit(self.allocator);
@@ -276,6 +306,7 @@ pub const History = struct {
             return false;
         }
         editor.selection = .{ .none = {} };
+        editor.bufferMut().setRedraw(true);
         to.appendAssumeCapacity(from.pop().?);
         return true;
     }
@@ -494,22 +525,13 @@ pub const Editor = struct {
             return error.InvalidCursor;
         }
 
-        var change_lines: std.ArrayList(BufferLine) = .empty;
-        defer {
-            for (change_lines.items) |*l| l.deinit();
-            change_lines.deinit(allocator);
+        const start_line = &buf.lines.items[start.line];
+        const end_line = &buf.lines.items[end.line];
+        if (!unicode.isBoundary(start_line.textSlice(), start.index) or
+            !unicode.isBoundary(end_line.textSlice(), end.index))
+        {
+            return error.InvalidByteIndex;
         }
-
-        // --- Reserve every allocation the mutation below needs. ---
-        //
-        // Deleting is destructive from the first `splitOff`, and the old
-        // ordering interleaved fallible steps with it: an OOM in
-        // `change_lines.insert` freed a line that had already been removed from
-        // the buffer (losing text), and an OOM building the undo `text` left
-        // the buffer edited with no record. Everything is sized here, from the
-        // still-intact buffer, so the sequence below cannot allocate.
-        const removed_line_count = (end.line - start.line) + 1;
-        try change_lines.ensureTotalCapacity(allocator, removed_line_count);
 
         // Exact size of the undo payload: the removed slices joined by the
         // removed lines' endings. Measured (not estimated) because the payload is
@@ -534,8 +556,7 @@ pub const Editor = struct {
         if (self.change) |*c| try c.items.ensureUnusedCapacity(allocator, 1);
 
         // Build the undo payload from the still-intact buffer, before any
-        // mutation. It is reserved above, so this cannot fail, which means the
-        // removed text is captured even if a later step does.
+        // mutation.
         {
             var first = true;
             var last_ending: LineEnding = .none;
@@ -551,47 +572,81 @@ pub const Editor = struct {
             }
         }
 
-        // --- Mutation. ---
-        //
-        // Both boundary splits happen before any line is removed from the
-        // buffer, so an allocation failure anywhere below leaves the buffer
-        // exactly as it was. `reserveAppend` then covers the rejoin, and
-        // `change_lines` / `text` / the undo record are already reserved, so
-        // the removal sequence cannot fail at all.
-        var after_opt: ?BufferLine = null;
-        defer if (after_opt) |*l| l.deinit();
-        try buf.lines.items[start.line].reserveAppend(allocator, &buf.lines.items[end.line]);
+        // --- Stage the joined line's attributes & text capacity before any mutation ---
+        // Every fallible allocation happens here; if anything returns OOM,
+        // `buf.lines` is left completely untouched.
+        const suffix_slice = end_line.textSlice()[end.index..];
+        const new_len = start.index + suffix_slice.len;
+        try start_line.text.ensureTotalCapacity(allocator, new_len);
 
-        if (start.line == end.line) {
-            after_opt = try buf.lines.items[start.line].splitOff(end.index);
-            change_lines.appendAssumeCapacity(try buf.lines.items[start.line].splitOff(start.index));
-            if (after_opt) |after| {
-                try buf.lines.items[start.line].append(&after);
-            }
-        } else {
-            after_opt = try buf.lines.items[end.line].splitOff(end.index);
-            change_lines.appendAssumeCapacity(try buf.lines.items[start.line].splitOff(start.index));
-            // Rejoin the end-line suffix onto the start line before the lines in
-            // between are removed. The removed prefix was appended first, so move
-            // it back to the front to keep `change_lines` in document order for
-            // the (already written) undo payload.
-            const end_line = &after_opt.?;
-            if (end_line.ending == .none) {
-                _ = end_line.setEnding(buf.lines.items[start.line].ending);
-            }
-            // `append` copies; `after_opt` stays owned here and is freed by
-            // the defer above.
-            try buf.lines.items[start.line].append(end_line);
+        var own_defaults = try start_line.attrs_list.default_attrs.clone_with(allocator);
+        errdefer own_defaults.deinit();
+        var staged_attrs = AttrsList.init_owned(allocator, own_defaults);
+        errdefer staged_attrs.deinit();
 
-            change_lines.insertAssumeCapacity(0, buf.lines.orderedRemove(end.line));
-            var li = end.line;
-            while (li > start.line + 1) {
-                li -= 1;
-                change_lines.insertAssumeCapacity(0, buf.lines.orderedRemove(li));
+        // Prefix spans from start_line clipped to [0, start.index).
+        for (start_line.attrs_list.spans.items) |*sp| {
+            if (sp.start >= start.index) break;
+            const s_end = @min(sp.end, start.index);
+            if (sp.start < s_end) {
+                var borrowed = try sp.attrs.to_attrs(allocator);
+                defer borrowed.deinit();
+                try staged_attrs.add_span(sp.start, s_end, &borrowed);
             }
-            const start_piece = change_lines.orderedRemove(change_lines.items.len - 1);
-            change_lines.insertAssumeCapacity(0, start_piece);
         }
+        // Suffix default span if joining two lines with different default attrs.
+        if (start.line != end.line and
+            suffix_slice.len > 0 and
+            !start_line.attrs_list.default_attrs.eql(&end_line.attrs_list.default_attrs))
+        {
+            var end_defaults = try end_line.attrs_list.default_attrs.to_attrs(allocator);
+            defer end_defaults.deinit();
+            try staged_attrs.add_span(start.index, new_len, &end_defaults);
+        }
+        // Suffix spans from end_line clipped to [end.index, ..) and shifted to start.index.
+        for (end_line.attrs_list.spans.items) |*sp| {
+            if (sp.end <= end.index) continue;
+            const s_start = @max(sp.start, end.index) - end.index + start.index;
+            const s_end = sp.end - end.index + start.index;
+            if (s_start < s_end) {
+                var borrowed = try sp.attrs.to_attrs(allocator);
+                defer borrowed.deinit();
+                try staged_attrs.add_span(s_start, s_end, &borrowed);
+            }
+        }
+
+        // --- Infallible commit (O(L) single shift, zero intermediate BufferLines) ---
+        if (start.line == end.line) {
+            if (suffix_slice.len > 0 and start.index != end.index) {
+                std.mem.copyForwards(
+                    u8,
+                    start_line.text.items[start.index .. start.index + suffix_slice.len],
+                    start_line.text.items[end.index..],
+                );
+            }
+            start_line.text.items.len = new_len;
+        } else {
+            const final_ending = end_line.ending;
+            start_line.text.items.len = start.index;
+            start_line.text.appendSliceAssumeCapacity(suffix_slice);
+            start_line.ending = final_ending;
+
+            // Deinit removed lines in place and compact the tail in one O(L) move.
+            const drop_start = start.line + 1;
+            const drop_end = end.line + 1;
+            for (buf.lines.items[drop_start..drop_end]) |*removed_line| {
+                removed_line.deinit();
+            }
+            const tail = buf.lines.items[drop_end..];
+            if (tail.len > 0) {
+                std.mem.copyForwards(BufferLine, buf.lines.items[drop_start .. drop_start + tail.len], tail);
+            }
+            buf.lines.items.len -= (drop_end - drop_start);
+        }
+        buf.lines.items[start.line].attrs_list.deinit();
+        buf.lines.items[start.line].attrs_list = staged_attrs;
+        buf.lines.items[start.line].reset();
+        buf.setRedraw(true);
 
         if (self.change) |*c| {
             c.items.appendAssumeCapacity(.{
@@ -617,19 +672,22 @@ pub const Editor = struct {
         data: []const u8,
         attrs_list: ?AttrsList,
     ) Error!Cursor {
+        // Own `attrs_list` across every exit path so OOM or `InvalidCursor`
+        // can never leak it.
+        var owned_attrs = attrs_list;
+        defer if (owned_attrs) |*a| a.deinit();
+
         var cursor = cursor_in;
         if (data.len == 0) {
-            if (attrs_list) |a| {
-                var owned = a;
-                owned.deinit();
-            }
             return cursor;
         }
         const allocator = self.allocator;
         const buf = self.bufferMut();
         const start = cursor;
 
-        // Ensure enough lines exist for this cursor.
+        // Ensure enough lines exist for this cursor. The previous last line
+        // gets `LineEnding.default` when `.none`, while the newly appended
+        // trailing line keeps `.none` (matching cosmic-text `editor.rs:329-337`).
         while (cursor.line >= buf.lines.items.len) {
             var last_ending: LineEnding = .none;
             if (buf.lines.items.len > 0) {
@@ -637,12 +695,11 @@ pub const Editor = struct {
                 last_ending = last.ending;
                 if (last_ending == .none) {
                     _ = last.setEnding(LineEnding.default);
-                    last_ending = last.ending;
                 }
             }
             var line = BufferLine.empty(allocator);
             errdefer line.deinit();
-            if (attrs_list) |a| {
+            if (owned_attrs) |a| {
                 var borrowed = try a.defaults(allocator);
                 defer borrowed.deinit();
                 const fresh = try AttrsList.init(allocator, &borrowed);
@@ -665,16 +722,6 @@ pub const Editor = struct {
         }
 
         // --- Prepare everything fallible before touching any text. ---
-        //
-        // Everything below splits the current line, and until the suffix is
-        // rejoined the buffer is deliberately missing text. Any allocation
-        // failure inside that window returned the error while `after` was
-        // simply freed, silently deleting the suffix. So: build the line parts,
-        // the attributes, the undo record's owned text, and the line-list
-        // capacity first, then mutate.
-
-        // Split the data into lines; a trailing line with no ending always
-        // exists (mirrors the `lines.push((default, None))` rule).
         var parts: std.ArrayList(Line) = .empty;
         defer parts.deinit(allocator);
         var diter = LineIter.init(data);
@@ -685,7 +732,10 @@ pub const Editor = struct {
 
         // Attributes for the inserted text: explicit, else the previous
         // character's span (mirrors `get_span(index.saturating_sub(1))`).
-        var final_attrs: AttrsList = if (attrs_list) |a| a else blk: {
+        var final_attrs: AttrsList = if (owned_attrs) |a| blk: {
+            owned_attrs = null;
+            break :blk a;
+        } else blk: {
             const span_attrs = buf.lines.items[cursor.line].attrs_list.get_span(cursor.index -| 1);
             break :blk AttrsList.init_owned(allocator, try span_attrs.clone_with(allocator));
         };
@@ -816,10 +866,14 @@ pub const Editor = struct {
     pub fn copySelection(self: *const Editor) Error!?std.ArrayList(u8) {
         const bounds = self.selectionBounds() orelse return null;
         const lines = self.buffer().lines.items;
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(self.allocator);
         const start = bounds.start;
         const end = bounds.end;
+        if (start.line >= lines.len or end.line >= lines.len) return error.InvalidCursor;
+        if (start.index > lines[start.line].textSlice().len or end.index > lines[end.line].textSlice().len) {
+            return error.InvalidCursor;
+        }
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.allocator);
         if (start.line == end.line) {
             try out.appendSlice(self.allocator, lines[start.line].textSlice()[start.index..end.index]);
         } else {
@@ -848,8 +902,12 @@ pub const Editor = struct {
 
     /// Replace the selection (if any) with `data`, moving the cursor past it.
     pub fn insertString(self: *Editor, data: []const u8, attrs_list: ?AttrsList) Error!void {
+        var owned_attrs = attrs_list;
+        errdefer if (owned_attrs) |*a| a.deinit();
         _ = try self.deleteSelection();
-        const new_cursor = try self.insertAt(self.cursor, data, attrs_list);
+        const pass = owned_attrs;
+        owned_attrs = null;
+        const new_cursor = try self.insertAt(self.cursor, data, pass);
         self.setCursor(new_cursor);
     }
 
@@ -867,9 +925,9 @@ pub const Editor = struct {
         }
         for (change.items.items) |*item| {
             if (item.insert) {
-                self.cursor = try self.insertAt(item.start, item.text.items, null);
+                self.setCursor(try self.insertAt(item.start, item.text.items, null));
             } else {
-                self.cursor = item.start;
+                self.setCursor(item.start);
                 try self.deleteRange(item.start, item.end);
             }
         }
@@ -952,7 +1010,7 @@ pub const Editor = struct {
                 }
             },
             .enter => {
-                if (self.auto_indent) {
+                if (self.auto_indent and self.cursor.line < self.buffer().lines.items.len) {
                     var line_text: std.ArrayList(u8) = .empty;
                     defer line_text.deinit(self.allocator);
                     try line_text.append(self.allocator, '\n');
@@ -974,16 +1032,16 @@ pub const Editor = struct {
             },
             .backspace => {
                 if (!(try self.deleteSelection())) {
+                    if (self.cursor.line >= self.buffer().lines.items.len) return error.InvalidCursor;
                     const end = self.cursor;
                     if (self.cursor.index > 0) {
                         // Whole UAX #29 grapheme cluster before the cursor.
                         // Intentional divergence: upstream removes one
                         // codepoint (editor.rs:582-589), which strands a
                         // combining mark or a ZWJ-sequence fragment.
-                        self.cursor.index = unicode.prevGraphemeStart(
-                            self.buffer().lines.items[self.cursor.line].textSlice(),
-                            self.cursor.index,
-                        );
+                        const line_text = self.buffer().lines.items[self.cursor.line].textSlice();
+                        const clamped = @min(self.cursor.index, line_text.len);
+                        self.cursor.index = unicode.prevGraphemeStart(line_text, clamped);
                     } else if (self.cursor.line > 0) {
                         self.cursor.line -= 1;
                         self.cursor.index = self.buffer().lines.items[self.cursor.line].textSlice().len;
@@ -995,6 +1053,7 @@ pub const Editor = struct {
             },
             .delete => {
                 if (!(try self.deleteSelection())) {
+                    if (self.cursor.line >= self.buffer().lines.items.len) return error.InvalidCursor;
                     var start = self.cursor;
                     var end = self.cursor;
                     const text = self.buffer().lines.items[start.line].textSlice();
@@ -1020,6 +1079,11 @@ pub const Editor = struct {
             .indent => {
                 const bounds: SelectionBounds = self.selectionBounds() orelse
                     .{ .start = self.cursor, .end = self.cursor };
+                if (bounds.start.line >= self.buffer().lines.items.len or
+                    bounds.end.line >= self.buffer().lines.items.len)
+                {
+                    return error.InvalidCursor;
+                }
                 const tab_width: usize = @intCast(self.getTabWidth());
                 var line_i = bounds.start.line;
                 while (line_i <= bounds.end.line) : (line_i += 1) {
@@ -1097,6 +1161,11 @@ pub const Editor = struct {
             .unindent => {
                 const bounds: SelectionBounds = self.selectionBounds() orelse
                     .{ .start = self.cursor, .end = self.cursor };
+                if (bounds.start.line >= self.buffer().lines.items.len or
+                    bounds.end.line >= self.buffer().lines.items.len)
+                {
+                    return error.InvalidCursor;
+                }
                 const tab_width: usize = @intCast(self.getTabWidth());
                 var line_i = bounds.start.line;
                 while (line_i <= bounds.end.line) : (line_i += 1) {

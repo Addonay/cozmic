@@ -337,15 +337,27 @@ fn postScriptName(
 
 fn decodeUtf16Be(allocator: std.mem.Allocator, data: []const u8) error{ OutOfMemory, InvalidEncoding }![]u8 {
     if (data.len % 2 != 0) return error.InvalidEncoding;
-    const units = try allocator.alloc(u16, data.len / 2);
-    defer allocator.free(units);
-    for (units, 0..) |*unit, i| {
-        unit.* = (@as(u16, data[i * 2]) << 8) | data[i * 2 + 1];
+    const unit_count = data.len / 2;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, unit_count);
+    var i: usize = 0;
+    while (i < unit_count) : (i += 1) {
+        const u = (@as(u16, data[i * 2]) << 8) | data[i * 2 + 1];
+        const cp: u21 = if (u >= 0xD800 and u <= 0xDBFF) blk: {
+            if (i + 1 >= unit_count) return error.InvalidEncoding;
+            i += 1;
+            const lo = (@as(u16, data[i * 2]) << 8) | data[i * 2 + 1];
+            if (lo < 0xDC00 or lo > 0xDFFF) return error.InvalidEncoding;
+            break :blk 0x10000 + ((@as(u21, u - 0xD800) << 10) | @as(u21, lo - 0xDC00));
+        } else if (u >= 0xDC00 and u <= 0xDFFF) {
+            return error.InvalidEncoding;
+        } else u;
+        var enc: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &enc) catch return error.InvalidEncoding;
+        try out.appendSlice(allocator, enc[0..n]);
     }
-    return std.unicode.utf16LeToUtf8Alloc(allocator, units) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.InvalidEncoding,
-    };
+    return out.toOwnedSlice(allocator);
 }
 
 fn decodeMacRoman(allocator: std.mem.Allocator, data: []const u8) error{OutOfMemory}![]u8 {
