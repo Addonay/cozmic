@@ -36,6 +36,7 @@ fn readFontFile(alloc: std.mem.Allocator, name: []const u8) ![]u8 {
             last_err = e;
         }
     }
+    if (last_err == error.FileNotFound) return error.SkipZigTest;
     return last_err;
 }
 

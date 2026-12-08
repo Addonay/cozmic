@@ -4,7 +4,6 @@
 //! point at the single canonical owner for each type.
 
 const std = @import("std");
-const Io = std.Io;
 
 pub const layout = @import("layout.zig");
 pub const render = @import("render.zig");
@@ -62,37 +61,65 @@ pub const freetype = @import("freetype");
 pub const Buffer = buffer.Buffer;
 pub const BufferWithFontSystem = buffer.BufferWithFontSystem;
 pub const BufferLine = buffer_line.BufferLine;
+pub const LayoutRun = buffer.LayoutRun;
+pub const LayoutRunIter = buffer.LayoutRunIter;
+pub const Highlight = buffer.Highlight;
+pub const RichSpan = buffer.Buffer.RichSpan;
+pub const MotionResult = buffer.MotionResult;
+pub const DirtyFlags = buffer.DirtyFlags;
+pub const CursorPosition = buffer.CursorPosition;
+pub const Measurement = buffer.Measurement;
 pub const Editor = edit.Editor;
+pub const EditorWithFontSystem = edit.EditorWithFontSystem;
+pub const BufferRef = edit.BufferRef;
+pub const SelectionBounds = edit.SelectionBounds;
 pub const History = edit.History;
 pub const Selection = edit.Selection;
 pub const Change = edit.Change;
 pub const ChangeItem = edit.ChangeItem;
 pub const Action = edit.Action;
 pub const Attrs = attrs.Attrs;
+pub const AttrsOwned = attrs.AttrsOwned;
 pub const AttrsList = attrs.AttrsList;
+pub const Span = attrs.Span;
 pub const Metrics = attrs.Metrics;
+pub const CacheMetrics = attrs.CacheMetrics;
 pub const Color = attrs.Color;
 pub const Weight = attrs.Weight;
 pub const Stretch = attrs.Stretch;
 pub const Style = attrs.Style;
 pub const Family = attrs.Family;
+pub const FamilyOwned = attrs.FamilyOwned;
+pub const FeatureTag = attrs.FeatureTag;
+pub const Feature = attrs.Feature;
+pub const FontFeatures = attrs.FontFeatures;
+pub const LetterSpacing = attrs.LetterSpacing;
 pub const UnderlineStyle = attrs.UnderlineStyle;
 pub const TextDecoration = attrs.TextDecoration;
 pub const DecorationMetrics = attrs.DecorationMetrics;
 pub const GlyphDecorationData = attrs.GlyphDecorationData;
 pub const CacheKeyFlags = attrs.CacheKeyFlags;
+pub const Font = font.Font;
 pub const FontSystem = font_system.FontSystem;
 pub const FontDb = font_system.FontDb;
+pub const FaceInfo = font_system.FaceInfo;
+pub const FontMatchAttrs = font_system.FontMatchAttrs;
 pub const Cursor = cursor.Cursor;
 pub const LayoutCursor = cursor.LayoutCursor;
 pub const Motion = cursor.Motion;
 pub const Scroll = cursor.Scroll;
 pub const Affinity = cursor.Affinity;
 pub const FontId = layout.FontId;
-pub const CursorPosition = buffer.CursorPosition;
-pub const Measurement = buffer.Measurement;
+pub const CacheKey = glyph_cache.CacheKey;
+pub const SubpixelBin = glyph_cache.SubpixelBin;
 pub const SwashCache = swash_cache.SwashCache;
 pub const Raster = font_raster.Raster;
+pub const Renderer = render.Renderer;
+pub const LegacyRenderer = render.LegacyRenderer;
+pub const Callback = render.Callback;
+pub const renderDecoration = render.renderDecoration;
+pub const Cached = cached.Cached;
+pub const BidiParagraphs = bidi_para.BidiParagraphs;
 
 /// Backend load diagnostics.
 ///
@@ -115,14 +142,26 @@ pub const backendVersion = struct {
 };
 pub const LineEnding = line_ending.LineEnding;
 pub const LineIter = line_ending.LineIter;
+pub const Line = line_ending.Line;
 pub const Wrap = layout.Wrap;
 pub const Align = layout.Align;
 pub const Ellipsize = layout.Ellipsize;
+pub const EllipsizeHeightLimit = layout.EllipsizeHeightLimit;
 pub const Hinting = layout.Hinting;
 pub const LayoutLine = layout.LayoutLine;
 pub const LayoutGlyph = layout.LayoutGlyph;
+pub const PhysicalGlyph = layout.PhysicalGlyph;
+pub const DecorationSpan = layout.DecorationSpan;
+pub const GlyphRange = layout.GlyphRange;
+pub const XRange = layout.XRange;
 pub const Direction = shape.Direction;
 pub const Shaping = shape.Shaping;
+pub const ShapeLine = shape.ShapeLine;
+pub const ShapeBuffer = shape.ShapeBuffer;
+pub const ShapeSpan = shape.ShapeSpan;
+pub const ShapeWord = shape.ShapeWord;
+pub const ShapeGlyph = shape.ShapeGlyph;
+pub const ShapeRunCache = shape_run_cache.ShapeRunCache;
 pub const ShapingError = shape.ShapeError;
 
 test {
@@ -156,8 +195,3 @@ test {
     _ = @import("font_parse.zig");
     _ = @import("types.zig");
 }
-
-// The `zig init` template helpers (`printAnotherMessage`, `add`) and the
-// template executable in `src/main.zig` were removed: the audit flagged them
-// as boilerplate that reads like public API but exercises none of the engine.
-// Examples for this library should drive `cozmic.Buffer` / `cozmic.FontSystem`.

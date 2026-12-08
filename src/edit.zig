@@ -409,6 +409,21 @@ pub const Editor = struct {
         return self.buffer_ref.getMut();
     }
 
+    /// Whether the underlying buffer needs a redraw.
+    pub fn redraw(self: *const Editor) bool {
+        return self.buffer().getRedraw();
+    }
+
+    /// Set whether the underlying buffer needs a redraw.
+    pub fn setRedraw(self: *Editor, value: bool) void {
+        self.bufferMut().setRedraw(value);
+    }
+
+    /// Pair this editor with a `FontSystem` for ergonomic chained calls.
+    pub fn borrowWith(self: *Editor, fs: *FontSystem) EditorWithFontSystem {
+        return .{ .editor = self, .font_system = fs };
+    }
+
     pub fn getCursor(self: *const Editor) Cursor {
         return self.cursor;
     }
@@ -1535,22 +1550,35 @@ fn trailingWhitespaceCodepoints(text: []const u8, end: usize) ?usize {
     return if (saw_non_ws) count else null;
 }
 
-fn isRtlCp(cp: u21) bool {
-    return (cp >= 0x0590 and cp <= 0x08FF) or
-        (cp >= 0xFB1D and cp <= 0xFDFF) or
-        (cp >= 0xFE70 and cp <= 0xFEFF);
-}
+/// Convenience pair of `*Editor` and `*FontSystem`, mirroring `BufferWithFontSystem`.
+pub const EditorWithFontSystem = struct {
+    editor: *Editor,
+    font_system: *FontSystem,
 
-pub fn detectRtlLine(text: []const u8) bool {
-    var it = unicode.codepointIterator(text);
-    while (it.next()) |cp| {
-        if (isRtlCp(cp.value)) return true;
-        if ((cp.value >= 'A' and cp.value <= 'Z') or (cp.value >= 'a' and cp.value <= 'z')) {
-            return false;
-        }
+    pub fn action(self: *EditorWithFontSystem, act: Action) Error!void {
+        return self.editor.action(self.font_system, act);
     }
-    return false;
-}
+
+    pub fn shapeAsNeeded(self: *EditorWithFontSystem, prune: bool) Error!void {
+        return self.editor.shapeAsNeeded(self.font_system, prune);
+    }
+
+    pub fn insertString(self: *EditorWithFontSystem, data: []const u8, attrs_list: ?AttrsList) Error!void {
+        return self.editor.insertString(data, attrs_list);
+    }
+
+    pub fn deleteSelection(self: *EditorWithFontSystem) Error!bool {
+        return self.editor.deleteSelection();
+    }
+
+    pub fn copySelection(self: *const EditorWithFontSystem) Error!?std.ArrayList(u8) {
+        return self.editor.copySelection();
+    }
+
+    pub fn applyChange(self: *EditorWithFontSystem, change: *Change) Error!bool {
+        return self.editor.applyChange(change);
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -1661,6 +1689,7 @@ fn readFontFixtureNamed(allocator: Allocator, name: []const u8) ![]u8 {
             last_err = e;
         }
     }
+    if (last_err == error.FileNotFound) return error.SkipZigTest;
     return last_err;
 }
 

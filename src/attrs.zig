@@ -473,6 +473,10 @@ pub const Metrics = struct {
     pub fn isValid(self: Metrics) bool {
         return isFinitePositive(self.font_size) and isFinitePositive(self.line_height);
     }
+
+    pub fn format(self: Metrics, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("Metrics({d}px / {d}px)", .{ self.font_size, self.line_height });
+    }
 };
 
 /// True when `v` is neither NaN/infinite nor `<= 0`.

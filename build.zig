@@ -1,5 +1,10 @@
 const std = @import("std");
-const clibs = @import("tools/clibs.zig");
+const clibs = @import("build/clibs.zig");
+
+fn hasPath(b: *std.Build, sub_path: []const u8) bool {
+    b.root.access(b.graph.io, sub_path, .{}) catch return false;
+    return true;
+}
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -17,10 +22,6 @@ pub fn build(b: *std.Build) void {
         "Bundle zlib + libpng so CBDT/sbix color emoji render (default true; ignored with -Dsystem-libs)",
     ) orelse true;
 
-    // Benchmarks must measure optimized code: a Debug harness is roughly an
-    // order of magnitude slower and its timings do not reflect shipped
-    // behavior. `-Doptimize` still controls the app and tests, which is why
-    // benches get their own library instantiation.
     const bench_optimize = b.option(
         std.lang.Optimize,
         "bench-optimize",
@@ -36,11 +37,9 @@ pub fn build(b: *std.Build) void {
     link_opts.addOption(bool, "bundled", !system_libs);
     const link_options = link_opts.createModule();
 
-    // The C libraries are compiled once (always optimized, see tools/clibs.zig)
-    // and shared by the library, tests and benches. `null` while the lazy
-    // source packages are still being fetched; the runner then re-runs build.
-    // A dependent's build script runs in that first pass too and asks for our
-    // modules, so they must exist by then, unlinked.
+    // The C libraries are compiled once (always optimized, see build/clibs.zig)
+    // and shared by the library, examples, tests, and benches. `null` while lazy
+    // source packages are still being fetched; Zig then re-runs `build`.
     const libs: ?clibs.Libs = if (system_libs) null else clibs.build(b, .{
         .target = target,
         .optimize = optimize,
@@ -55,143 +54,193 @@ pub fn build(b: *std.Build) void {
     const mod = graph.create(b, optimize, true);
     if (!system_libs and libs == null) return;
 
-    // Demo executable: shapes one line with the host's fonts.
-    const exe = b.addExecutable(.{
-        .name = "cozmic",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
+    // -----------------------------------------------------------------------
+    // Examples (`examples/` lives on both `main` and `dev`)
+    // -----------------------------------------------------------------------
+    const examples = [_]struct {
+        name: []const u8,
+        run_step: []const u8,
+        src: []const u8,
+        desc: []const u8,
+    }{
+        .{
+            .name = "cozmic",
+            .run_step = "run",
+            .src = "examples/basic_layout.zig",
+            .desc = "Run the basic layout & measurement example",
+        },
+        .{
+            .name = "example-rich-text",
+            .run_step = "run-rich-text",
+            .src = "examples/rich_text_decorations.zig",
+            .desc = "Run the rich-text styling & decorations example",
+        },
+        .{
+            .name = "example-editor",
+            .run_step = "run-editor",
+            .src = "examples/editor_workflow.zig",
+            .desc = "Run the interactive Editor + History workflow example",
+        },
+        .{
+            .name = "example-raster",
+            .run_step = "run-raster",
+            .src = "examples/raster_ppm.zig",
+            .desc = "Run the FreeType + SwashCache glyph rasterization example",
+        },
+    };
+
+    const examples_step = b.step("examples", "Build all cozmic example executables");
+    var example_modules: [examples.len]*std.Build.Module = undefined;
+    for (examples, 0..) |ex, i| {
+        const ex_mod = b.createModule(.{
+            .root_source_file = b.path(ex.src),
             .target = target,
             .optimize = optimize,
             .imports = &.{.{ .name = "cozmic", .module = mod }},
-        }),
-    });
-    b.installArtifact(exe);
-    const run_cmd = b.addRunArtifact(exe);
-    run_cmd.step.dependOn(b.getInstallStep());
-    run_cmd.addPassthruArgs();
-    b.step("run", "Shape one line and print its metrics").dependOn(&run_cmd.step);
+        });
+        example_modules[i] = ex_mod;
+        const exe = b.addExecutable(.{
+            .name = ex.name,
+            .root_module = ex_mod,
+        });
+        const install_ex = b.addInstallArtifact(exe, .{});
+        examples_step.dependOn(&install_ex.step);
+        if (i == 0) b.getInstallStep().dependOn(&install_ex.step);
 
-    // Tests resolve fixtures relative to the package root (`tests/fonts`,
-    // `tests/images`), independent of the invocation cwd.
+        const run_cmd = b.addRunArtifact(exe);
+        run_cmd.step.dependOn(&install_ex.step);
+        run_cmd.addPassthruArgs();
+        b.step(ex.run_step, ex.desc).dependOn(&run_cmd.step);
+    }
+
+    // -----------------------------------------------------------------------
+    // Tests (`tests/all.zig` exists on `dev`; `src/` unit tests always run)
+    // -----------------------------------------------------------------------
+    const has_tests = hasPath(b, "tests/all.zig");
+    const has_tools = hasPath(b, "tools/gen_dyn_bindings.py");
+    const has_benches = hasPath(b, "benches/matched.zig");
+
     const test_step = b.step("test", "Run tests");
-    for ([_]*std.Build.Module{
-        mod,
-        exe.root_module,
-        b.createModule(.{
-            // Ported upstream suites (direction, wrap stability, images, ...)
-            // plus regression tests; see `tests/all.zig`.
+    {
+        const run_core = b.addRunArtifact(b.addTest(.{ .root_module = mod }));
+        run_core.setCwd(b.path("."));
+        test_step.dependOn(&run_core.step);
+    }
+    if (has_tests) {
+        const suite_mod = b.createModule(.{
             .root_source_file = b.path("tests/all.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
             .imports = &.{.{ .name = "cozmic", .module = mod }},
-        }),
-    }) |test_mod| {
-        const run = b.addRunArtifact(b.addTest(.{ .root_module = test_mod }));
-        run.setCwd(b.path("."));
-        test_step.dependOn(&run.step);
+        });
+        const run_suite = b.addRunArtifact(b.addTest(.{ .root_module = suite_mod }));
+        run_suite.setCwd(b.path("."));
+        test_step.dependOn(&run_suite.step);
     }
 
-    // Drift gate for the checked-in generated runtime bindings used by
-    // `-Dsystem-libs`. Pure text I/O, forced to run because the cache cannot
-    // see directory-scan inputs. `hb_ft_*` is excluded: only the optional
-    // FreeType bridge uses it, and a HarfBuzz built without FreeType must still
-    // load and shape.
-    const check_bindings = b.step("check-bindings", "Verify generated dynamic bindings are up to date");
-    for ([_]struct {
-        bindings: []const u8,
-        generated: []const u8,
-        exclude_prefix: ?[]const u8 = null,
-    }{
-        .{
-            .bindings = "src/harfbuzz/c_bindings.zig",
-            .generated = "src/harfbuzz/c_bindings_dyn.zig",
-            .exclude_prefix = "hb_ft_",
-        },
-        .{
-            .bindings = "src/freetype/c_bindings.zig",
-            .generated = "src/freetype/c_bindings_dyn.zig",
-        },
-    }) |entry| {
-        const check = b.addSystemCommand(&.{ "python3", "tools/gen_dyn_bindings.py", "--check", "--bindings" });
-        check.has_side_effects = true;
-        check.addFileArg2(b.path(entry.bindings), .{});
-        check.addArg("--scan");
-        for ([_][]const u8{ "src", "benches", "tests" }) |scan| {
-            check.addDirectoryArg2(b.path(scan), .{});
+    // Drift gate for generated runtime bindings used by `-Dsystem-libs`.
+    if (has_tools) {
+        const check_bindings = b.step("check-bindings", "Verify generated dynamic bindings are up to date");
+        for ([_]struct {
+            bindings: []const u8,
+            generated: []const u8,
+            exclude_prefix: ?[]const u8 = null,
+        }{
+            .{
+                .bindings = "src/harfbuzz/c_bindings.zig",
+                .generated = "src/harfbuzz/c_bindings_dyn.zig",
+                .exclude_prefix = "hb_ft_",
+            },
+            .{
+                .bindings = "src/freetype/c_bindings.zig",
+                .generated = "src/freetype/c_bindings_dyn.zig",
+            },
+        }) |entry| {
+            const check = b.addSystemCommand(&.{ "python3", "tools/gen_dyn_bindings.py", "--check", "--bindings" });
+            check.has_side_effects = true;
+            check.addFileArg2(b.path(entry.bindings), .{});
+            check.addArg("--scan");
+            check.addDirectoryArg2(b.path("src"), .{});
+            if (has_benches) check.addDirectoryArg2(b.path("benches"), .{});
+            if (has_tests) check.addDirectoryArg2(b.path("tests"), .{});
+            check.addArg("--out");
+            check.addFileArg2(b.path(entry.generated), .{});
+            if (entry.exclude_prefix) |prefix| check.addArgs(&.{ "--exclude-prefix", prefix });
+            check_bindings.dependOn(&check.step);
         }
-        check.addArg("--out");
-        check.addFileArg2(b.path(entry.generated), .{});
-        if (entry.exclude_prefix) |prefix| check.addArgs(&.{ "--exclude-prefix", prefix });
-        check_bindings.dependOn(&check.step);
+        test_step.dependOn(check_bindings);
     }
-    test_step.dependOn(check_bindings);
 
-    // Benches.
-    const bench_core = graph.create(b, bench_optimize, false);
+    // -----------------------------------------------------------------------
+    // Benchmarks (present on `dev`; omitted on `main` and for package consumers)
+    // -----------------------------------------------------------------------
+    if (has_benches) {
+        const bench_core = graph.create(b, bench_optimize, false);
 
-    const matched_exe = b.addExecutable(.{
-        .name = "bench-matched",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("benches/matched.zig"),
-            .target = target,
-            .optimize = bench_optimize,
-            .imports = &.{.{ .name = "cozmic", .module = bench_core }},
-        }),
-    });
-    const matched_run = b.addRunArtifact(matched_exe);
-    matched_run.setCwd(b.path("."));
-    b.step("bench-matched", "Run the cold-layout workloads matched by benches/upstream/matched_probe.rs")
-        .dependOn(&matched_run.step);
-
-    const memory_exe = b.addExecutable(.{
-        .name = "bench-memory",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("benches/memory.zig"),
-            .target = target,
-            .optimize = bench_optimize,
-            .imports = &.{.{ .name = "cozmic", .module = bench_core }},
-        }),
-    });
-    const memory_run = b.addRunArtifact(memory_exe);
-    memory_run.setCwd(b.path("."));
-    b.step("bench-memory", "Report cozmic heap usage per phase of the matched workload")
-        .dependOn(&memory_run.step);
-
-    // `zig build bench -- [--format json] [--quick] [--iter N] [--warmup N]`
-    const bench_step = b.step("bench", "Run benchmarks (-- --quick for a fast harness smoke run)");
-    var prev_bench: ?*std.Build.Step = null;
-    for ([_]struct { name: []const u8, src: []const u8 }{
-        .{ .name = "bench-layout", .src = "benches/layout.zig" },
-        .{ .name = "bench-shaping", .src = "benches/shaping.zig" },
-        .{ .name = "bench-decoration-toggle", .src = "benches/decoration_toggle.zig" },
-    }) |bench| {
-        const bench_exe = b.addExecutable(.{
-            .name = bench.name,
+        const matched_exe = b.addExecutable(.{
+            .name = "bench-matched",
             .root_module = b.createModule(.{
-                .root_source_file = b.path(bench.src),
+                .root_source_file = b.path("benches/matched.zig"),
                 .target = target,
                 .optimize = bench_optimize,
-                .imports = &.{
-                    .{ .name = "cozmic", .module = bench_core },
-                    .{ .name = "build_options", .module = build_options },
-                },
+                .imports = &.{.{ .name = "cozmic", .module = bench_core }},
             }),
         });
-        const bench_run = b.addRunArtifact(bench_exe);
-        bench_run.addPassthruArgs();
-        bench_run.setCwd(b.path("."));
-        // One at a time: parallel runs interleave JSON lines and contend for CPU.
-        if (prev_bench) |prev| bench_run.step.dependOn(prev);
-        bench_step.dependOn(&bench_run.step);
-        prev_bench = &bench_run.step;
-    }
+        const matched_run = b.addRunArtifact(matched_exe);
+        matched_run.setCwd(b.path("."));
+        b.step("bench-matched", "Run the cold-layout workloads matched by benches/upstream/matched_probe.rs")
+            .dependOn(&matched_run.step);
 
-    // Dual-engine compare: Zig benches + Rust criterion benches, joined table.
-    // `--zig-bin` pins the compiler this build was launched with.
-    const compare = b.addSystemCommand(&.{ "python3", "tools/bench_compare.py", "--zig-bin", b.graph.zig_exe });
-    compare.addPassthruArgs();
-    b.step("bench-compare", "Run cozmic + cosmic-text benches, join as table").dependOn(&compare.step);
+        const memory_exe = b.addExecutable(.{
+            .name = "bench-memory",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("benches/memory.zig"),
+                .target = target,
+                .optimize = bench_optimize,
+                .imports = &.{.{ .name = "cozmic", .module = bench_core }},
+            }),
+        });
+        const memory_run = b.addRunArtifact(memory_exe);
+        memory_run.setCwd(b.path("."));
+        b.step("bench-memory", "Report cozmic heap usage per phase of the matched workload")
+            .dependOn(&memory_run.step);
+
+        // `zig build bench -- [--format json] [--quick] [--iter N] [--warmup N]`
+        const bench_step = b.step("bench", "Run benchmarks (-- --quick for a fast harness smoke run)");
+        var prev_bench: ?*std.Build.Step = null;
+        for ([_]struct { name: []const u8, src: []const u8 }{
+            .{ .name = "bench-layout", .src = "benches/layout.zig" },
+            .{ .name = "bench-shaping", .src = "benches/shaping.zig" },
+            .{ .name = "bench-decoration-toggle", .src = "benches/decoration_toggle.zig" },
+        }) |bench| {
+            const bench_exe = b.addExecutable(.{
+                .name = bench.name,
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path(bench.src),
+                    .target = target,
+                    .optimize = bench_optimize,
+                    .imports = &.{
+                        .{ .name = "cozmic", .module = bench_core },
+                        .{ .name = "build_options", .module = build_options },
+                    },
+                }),
+            });
+            const bench_run = b.addRunArtifact(bench_exe);
+            bench_run.addPassthruArgs();
+            bench_run.setCwd(b.path("."));
+            // One at a time: parallel runs interleave JSON lines and contend for CPU.
+            if (prev_bench) |prev| bench_run.step.dependOn(prev);
+            bench_step.dependOn(&bench_run.step);
+            prev_bench = &bench_run.step;
+        }
+
+        if (hasPath(b, "tools/bench_compare.py")) {
+            const compare = b.addSystemCommand(&.{ "python3", "tools/bench_compare.py", "--zig-bin", b.graph.zig_exe });
+            compare.addPassthruArgs();
+            b.step("bench-compare", "Run cozmic + cosmic-text benches, join as table").dependOn(&compare.step);
+        }
+    }
 }
 
 /// Everything needed to instantiate the cozmic module graph at some optimize

@@ -371,6 +371,12 @@ pub const Buffer = struct {
         if (!metrics.isValid()) return error.InvalidMetrics;
     }
 
+    /// Create an empty buffer without requiring a `FontSystem` yet.
+    pub const initEmpty = initWithAllocator;
+
+    /// Create a buffer with one empty line shaped until scroll (cosmic-text `Buffer::new`).
+    pub const init = initWithText;
+
     pub fn initWithAllocator(allocator: Allocator, metrics: Metrics) Error!Buffer {
         try validateMetrics(metrics);
         return .{
@@ -414,6 +420,11 @@ pub const Buffer = struct {
 
     pub fn borrowWith(self: *Buffer, font_system_: *FontSystem) BufferWithFontSystem {
         return .{ .buffer = self, .font_system = font_system_ };
+    }
+
+    /// Read-only slice of lines in this buffer.
+    pub fn linesSlice(self: *const Buffer) []const BufferLine {
+        return self.lines.items;
     }
 
     /// Invalidate caches per pending dirty flags, then clear them.

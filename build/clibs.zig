@@ -30,10 +30,18 @@ fn cOptimize(optimize: std.lang.Optimize) std.lang.Optimize {
 }
 
 /// Returns null while lazy dependencies are still being fetched; the build
-/// runner re-runs `build` once they are available.
+/// runner re-runs `build` once they are available. Queries all required lazy
+/// dependencies up front so Zig fetches them in parallel in a single pass.
 pub fn build(b: *std.Build, opts: Options) ?Libs {
-    const hb_dep = b.lazyDependency("harfbuzz", .{}) orelse return null;
-    const ft_dep = b.lazyDependency("freetype", .{}) orelse return null;
+    const hb_dep_opt = b.lazyDependency("harfbuzz", .{});
+    const ft_dep_opt = b.lazyDependency("freetype", .{});
+    const z_dep_opt = if (opts.color_bitmaps) b.lazyDependency("zlib", .{}) else null;
+    const png_dep_opt = if (opts.color_bitmaps) b.lazyDependency("libpng", .{}) else null;
+
+    const hb_dep = hb_dep_opt orelse return null;
+    const ft_dep = ft_dep_opt orelse return null;
+    if (opts.color_bitmaps and (z_dep_opt == null or png_dep_opt == null)) return null;
+
     const optimize = cOptimize(opts.optimize);
 
     const freetype = b.addLibrary(.{
@@ -73,18 +81,17 @@ pub fn build(b: *std.Build, opts: Options) ?Libs {
     });
 
     if (opts.color_bitmaps) {
-        if (buildPng(b, opts.target, optimize)) |png| {
-            ft.addCMacro("COZMIC_FT_PNG", "1");
-            ft.addIncludePath(png.zlib_include);
-            ft.addIncludePath(png.png_include);
-            ft.addIncludePath(png.png_conf);
-            ft.addCSourceFiles(.{
-                .root = ft_dep.path("src"),
-                .files = &.{"gzip/ftgzip.c"},
-                .flags = &.{ "-std=c99", "-fno-sanitize=undefined" },
-            });
-            ft.linkLibrary(png.lib);
-        } else return null;
+        const png = buildPng(b, opts.target, optimize, z_dep_opt.?, png_dep_opt.?);
+        ft.addCMacro("COZMIC_FT_PNG", "1");
+        ft.addIncludePath(png.zlib_include);
+        ft.addIncludePath(png.png_include);
+        ft.addIncludePath(png.png_conf);
+        ft.addCSourceFiles(.{
+            .root = ft_dep.path("src"),
+            .files = &.{"gzip/ftgzip.c"},
+            .flags = &.{ "-std=c99", "-fno-sanitize=undefined" },
+        });
+        ft.linkLibrary(png.lib);
     }
 
     const harfbuzz = b.addLibrary(.{
@@ -156,10 +163,13 @@ const Png = struct {
     png_conf: std.Build.LazyPath,
 };
 
-fn buildPng(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) ?Png {
-    const z_dep = b.lazyDependency("zlib", .{}) orelse return null;
-    const png_dep = b.lazyDependency("libpng", .{}) orelse return null;
-
+fn buildPng(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    z_dep: *std.Build.Dependency,
+    png_dep: *std.Build.Dependency,
+) Png {
     const lib = b.addLibrary(.{
         .name = "cozmic_png",
         .root_module = b.createModule(.{
@@ -169,11 +179,15 @@ fn buildPng(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
         }),
     });
     const m = lib.root_module;
-    const flags: []const []const u8 = &.{ "-std=c99", "-fno-sanitize=undefined" };
+    const base_flags: []const []const u8 = &.{ "-std=c99", "-fno-sanitize=undefined" };
+    const zlib_flags: []const []const u8 = if (target.result.os.tag == .windows)
+        base_flags
+    else
+        &.{ "-std=c99", "-fno-sanitize=undefined", "-DZ_HAVE_UNISTD_H" };
     m.addCSourceFiles(.{
         .root = z_dep.path("."),
         .files = &.{ "adler32.c", "crc32.c", "inffast.c", "inflate.c", "inftrees.c", "zutil.c" },
-        .flags = &.{ "-std=c99", "-fno-sanitize=undefined", "-DZ_HAVE_UNISTD_H" },
+        .flags = zlib_flags,
     });
 
     // libpng's configure normally generates pnglibconf.h; src/c holds a
@@ -197,7 +211,7 @@ fn buildPng(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.
             "png.c",    "pngerror.c", "pngget.c",   "pngmem.c", "pngread.c",
             "pngrio.c", "pngrtran.c", "pngrutil.c", "pngset.c", "pngtrans.c",
         },
-        .flags = flags,
+        .flags = base_flags,
     });
     return .{
         .lib = lib,
