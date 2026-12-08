@@ -159,6 +159,8 @@ pub const FontDb = struct {
     mono_family: []u8,
     sans_family: []u8,
     serif_family: []u8,
+    cursive_family: []u8,
+    fantasy_family: []u8,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) std.mem.Allocator.Error!FontDb {
@@ -168,11 +170,17 @@ pub const FontDb = struct {
         errdefer allocator.free(sans);
         const serif = try allocator.dupe(u8, DEFAULT_SERIF_FAMILY);
         errdefer allocator.free(serif);
+        const cursive = try allocator.dupe(u8, DEFAULT_SANS_FAMILY);
+        errdefer allocator.free(cursive);
+        const fantasy = try allocator.dupe(u8, DEFAULT_SANS_FAMILY);
+        errdefer allocator.free(fantasy);
         return .{
             .faces = .empty,
             .mono_family = mono,
             .sans_family = sans,
             .serif_family = serif,
+            .cursive_family = cursive,
+            .fantasy_family = fantasy,
             .allocator = allocator,
         };
     }
@@ -188,6 +196,8 @@ pub const FontDb = struct {
         self.allocator.free(self.mono_family);
         self.allocator.free(self.sans_family);
         self.allocator.free(self.serif_family);
+        self.allocator.free(self.cursive_family);
+        self.allocator.free(self.fantasy_family);
         self.* = undefined;
     }
 
@@ -207,6 +217,18 @@ pub const FontDb = struct {
         const duped = try self.allocator.dupe(u8, name);
         self.allocator.free(self.serif_family);
         self.serif_family = duped;
+    }
+
+    pub fn setCursiveFamily(self: *FontDb, name: []const u8) std.mem.Allocator.Error!void {
+        const duped = try self.allocator.dupe(u8, name);
+        self.allocator.free(self.cursive_family);
+        self.cursive_family = duped;
+    }
+
+    pub fn setFantasyFamily(self: *FontDb, name: []const u8) std.mem.Allocator.Error!void {
+        const duped = try self.allocator.dupe(u8, name);
+        self.allocator.free(self.fantasy_family);
+        self.fantasy_family = duped;
     }
 
     pub fn addFace(
@@ -400,8 +422,8 @@ pub const FontDb = struct {
             .monospace => self.mono_family,
             .sans_serif => self.sans_family,
             .serif => self.serif_family,
-            .cursive => self.sans_family,
-            .fantasy => self.sans_family,
+            .cursive => self.cursive_family,
+            .fantasy => self.fantasy_family,
         };
     }
 
@@ -1367,6 +1389,11 @@ pub const FontSystem = struct {
 
     pub fn getLocale(self: *const FontSystem) []const u8 {
         return self.locale;
+    }
+
+    /// Read-only access to the font database.
+    pub fn getDb(self: *const FontSystem) *const FontDb {
+        return &self.db;
     }
 
     /// Mutable db access clears the match cache (mirrors `db_mut`).

@@ -537,7 +537,10 @@ fn readTestFont(allocator: std.mem.Allocator) ![]u8 {
         "tests/fonts/Inter-Regular.ttf",
         allocator,
         .limited(1 << 24),
-    );
+    ) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
 }
 
 /// Installed color-font candidates (same list as the `raster_ft` and
