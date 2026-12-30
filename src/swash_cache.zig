@@ -82,25 +82,16 @@ pub const CacheKey = glyph_cache.CacheKey;
 
 const KeyContext = struct {
     pub fn hash(_: KeyContext, k: CacheKey) u64 {
-        const packed_key = extern struct {
-            font_id: u32,
-            font_size_bits: u32,
-            flags: u32,
-            glyph_id: u16,
-            font_weight: u16,
-            x_bin: u8,
-            y_bin: u8,
-            pad: u16 = 0,
-        }{
-            .font_id = k.font_id,
-            .font_size_bits = k.font_size_bits,
-            .flags = k.flags.bits,
-            .glyph_id = k.glyph_id,
-            .font_weight = k.font_weight,
-            .x_bin = @backingInt(k.x_bin),
-            .y_bin = @backingInt(k.y_bin),
-        };
-        return std.hash.Wyhash.hash(0, std.mem.asBytes(&packed_key));
+        // The key is a fixed 18 bytes, so two folded multiplies mix it as well
+        // as a general byte hash at a fraction of the cost.
+        const face = @as(u64, k.font_id) << 32 | k.font_size_bits;
+        const glyph = @as(u64, k.flags.bits) << 32 | @as(u64, k.glyph_id) << 16 | k.font_weight;
+        const bins = @as(u64, @backingInt(k.x_bin)) << 8 | @backingInt(k.y_bin);
+        return fold(fold(face ^ 0xa0761d6478bd642f, glyph ^ 0xe7037ed1a0b428db), bins ^ 0x8ebc6af09c88c6e3);
+    }
+    inline fn fold(a: u64, b: u64) u64 {
+        const product = @as(u128, a) * b;
+        return @as(u64, @truncate(product)) ^ @as(u64, @truncate(product >> 64));
     }
     pub fn eql(_: KeyContext, a: CacheKey, b: CacheKey) bool {
         return CacheKey.eql(a, b);

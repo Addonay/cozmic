@@ -319,7 +319,7 @@ test "e2e: attrs family selects the matching registered font and falls back per 
     var it = buf.layoutRuns();
     while (it.next()) |run| {
         for (run.glyphs) |g| {
-            if (g.font_id == iid and g.glyph_id != 0) saw_inter = true;
+            if (g.style.font_id == iid and g.glyph_id != 0) saw_inter = true;
         }
     }
     try std.testing.expect(saw_inter);
@@ -332,7 +332,7 @@ test "e2e: attrs family selects the matching registered font and falls back per 
     var it2 = buf.layoutRuns();
     while (it2.next()) |run| {
         for (run.glyphs) |g| {
-            if (g.font_id == aid and g.glyph_id != 0) saw_arabic = true;
+            if (g.style.font_id == aid and g.glyph_id != 0) saw_arabic = true;
         }
     }
     try std.testing.expect(saw_arabic);
@@ -453,7 +453,7 @@ test "e2e: Basic shaping repatches missing glyphs through the registered resolve
     var it = buf.layoutRuns();
     while (it.next()) |run| {
         for (run.glyphs) |g| {
-            if (g.font_id == aid and g.glyph_id != 0) saw_repatched = true;
+            if (g.style.font_id == aid and g.glyph_id != 0) saw_repatched = true;
         }
     }
     try std.testing.expect(saw_repatched);
@@ -463,12 +463,9 @@ test "fixture compiles against canonical layout types" {
     // Compile-time contract check: these names must resolve to one owner and
     // stay mutually assignable (guard against re-duplication).
     const a: layout_mod.LayoutGlyph = .{
+        .style = &.{ .font_size = 16 },
         .start = 0,
         .end = 1,
-        .font_size = 16,
-        .font_weight = attrs_mod.Weight.normal,
-        .line_height_opt = null,
-        .font_id = 0,
         .glyph_id = 0,
         .x = 0,
         .y = 0,
@@ -476,9 +473,6 @@ test "fixture compiles against canonical layout types" {
         .level = 0,
         .x_offset = 0,
         .y_offset = 0,
-        .color_opt = null,
-        .metadata = 0,
-        .cache_key_flags = .{},
     };
     const b: buffer_mod.LayoutRun = .{
         .line_i = 0,
