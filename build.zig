@@ -189,7 +189,7 @@ pub fn build(b: *std.Build) void {
         });
         const matched_run = b.addRunArtifact(matched_exe);
         matched_run.setCwd(b.path("."));
-        b.step("bench-matched", "Run the cold-layout workloads matched by benches/upstream/matched_probe.rs")
+        b.step("bench-matched", "Run the workloads matched by benches/upstream/matched_probe.rs")
             .dependOn(&matched_run.step);
 
         const memory_exe = b.addExecutable(.{
@@ -205,6 +205,20 @@ pub fn build(b: *std.Build) void {
         memory_run.setCwd(b.path("."));
         b.step("bench-memory", "Report cozmic heap usage per phase of the matched workload")
             .dependOn(&memory_run.step);
+
+        const extras_exe = b.addExecutable(.{
+            .name = "bench-extras",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("benches/extras.zig"),
+                .target = target,
+                .optimize = bench_optimize,
+                .imports = &.{.{ .name = "cozmic", .module = bench_core }},
+            }),
+        });
+        const extras_run = b.addRunArtifact(extras_exe);
+        extras_run.setCwd(b.path("."));
+        b.step("bench-extras", "Time features upstream cosmic-text has no counterpart for")
+            .dependOn(&extras_run.step);
 
         // `zig build bench -- [--format json] [--quick] [--iter N] [--warmup N]`
         const bench_step = b.step("bench", "Run benchmarks (-- --quick for a fast harness smoke run)");

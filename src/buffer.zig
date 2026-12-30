@@ -1472,7 +1472,7 @@ pub const Buffer = struct {
         return MotionResult{ .cursor = cur, .x_opt = x_opt };
     }
 
-    /// Draw the buffer (port of `Buffer::draw`, buffer.rs:1636-1659).
+    /// Draw the buffer (port of `Buffer::draw`).
     ///
     /// Shapes until scroll, then emits glyph pixels from `cache` and
     /// decoration rectangles through `callback`. `callback` must not call
@@ -1484,22 +1484,12 @@ pub const Buffer = struct {
         color: Color,
         callback: render_mod.Callback,
     ) Error!void {
-        try self.shapeUntilScroll(font_system_, false);
         var legacy = render_mod.LegacyRenderer.init(cache, callback);
-        var it = self.layoutRuns();
-        while (it.next()) |run| {
-            for (run.glyphs) |glyph| {
-                const physical = glyph.physical(0, run.line_y, 1.0);
-                legacy.renderer().glyph(physical, glyph.color_opt orelse color);
-            }
-            // Decorations after glyphs so strikethrough covers them
-            // (buffer.rs:1677).
-            render_mod.renderDecoration(legacy.renderer(), renderRunView(run), color);
-        }
+        try self.render(font_system_, legacy.renderer(), color);
     }
 
-    /// Render the buffer through a `render.Renderer` (port of `Buffer::render`,
-    /// buffer.rs:1664-1680).
+    /// Render the buffer through a `render.Renderer` (port of
+    /// `Buffer::render`). `font_system_` is handed to every glyph call.
     pub fn render(
         self: *Buffer,
         font_system_: *FontSystem,
@@ -1511,8 +1501,9 @@ pub const Buffer = struct {
         while (it.next()) |run| {
             for (run.glyphs) |glyph| {
                 const physical = glyph.physical(0, run.line_y, 1.0);
-                renderer.glyph(physical, glyph.color_opt orelse color);
+                renderer.glyph(font_system_, physical, glyph.color_opt orelse color);
             }
+            // Decorations after glyphs so strikethrough covers them.
             render_mod.renderDecoration(renderer, renderRunView(run), color);
         }
     }
