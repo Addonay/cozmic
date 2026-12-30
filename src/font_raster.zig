@@ -1384,7 +1384,11 @@ test "autohint and smooth_overlaps are opt-in; a font's own hinting is not" {
     }) |case| {
         const path = try std.fmt.allocPrint(allocator, "tests/fonts/{s}", .{case.file});
         defer allocator.free(path);
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .unlimited);
+        // The release tree on `main` ships without `tests/fonts`.
+        const bytes = std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .unlimited) catch |err| switch (err) {
+            error.FileNotFound => return error.SkipZigTest,
+            else => return err,
+        };
         defer allocator.free(bytes);
         var raster = try Raster.init(allocator);
         defer raster.deinit();
