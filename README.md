@@ -24,11 +24,11 @@ keycodes, clipboard services, or a GPU device.
   decorations (underline/strikethrough styles that skip re-shaping on attribute
   edits), hit testing, caret/selection geometry, rich text, and full `Editor` with
   bounded `edit.History` undo/redo + save points.
-- **Faster than upstream**: on matched cold-layout benchmarks producing identical
-  glyphs and advance sums (`run_cache` off), cozmic 0.3.0 runs in
-  **0.45x–0.68x** of COSMIC Text's wall time (~1.5x–2.2x faster) with O(1)
-  intrusive-LRU `ShapeRunCache`, zero-alloc borrowed HarfBuzz shaping, shared
-  `FontSystem.shape_buffer` scratch pools, and ASCII/single-space fast paths.
+- **Faster cold layout than upstream**: with identical glyphs and advance sums,
+  cozmic lays out fresh text in **0.51x–0.65x** of COSMIC Text's time (~1.5x–2x
+  faster). A bounded O(1) LRU `ShapeRunCache` is on by default and makes
+  repeated text another 2–3x faster. Uncached glyph rasterizing is slower than
+  upstream; see [Benchmarks](#benchmarks).
 - **Low memory footprint**: memory-mapped shared `font_blob.Blob` handles per
   font file (zero prefault, shared across shaper and rasterizer), O(1) lookups,
   and a bounded 32 MiB `SwashCache` glyph image budget.
@@ -65,6 +65,7 @@ zig build test          # unit tests (plus ported upstream suites & binding drif
 zig build bench         # cozmic benchmarks (-- --quick for a fast smoke run) [dev branch]
 zig build bench-matched # matched cold-layout comparison [dev branch]
 zig build bench-memory  # heap allocations & live KiB per phase [dev branch]
+zig build bench-extras  # cozmic-only features [dev branch]
 ```
 
 Build options:
@@ -79,15 +80,30 @@ Build options:
 
 ## Benchmarks
 
-Measured on Linux x86-64 (Zig 0.17.1, bundled HarfBuzz 14.1.0 / FreeType 2.14.3,
-`run_cache` off, identical glyph counts and advance-width sums):
+Ryzen 5 5625U, Linux x86-64, Zig 0.17.1, bundled HarfBuzz 14.1.0 / FreeType
+2.14.3, against cosmic-text `f9a7e68`. Layout rows produce identical glyph
+counts and advance-width sums. Below 1.00x cozmic is faster.
 
-| Workload | Glyphs | cozmic 0.2.0 | cozmic 0.3.0 | vs 0.2.0 | cosmic-text (ref) | vs cosmic-text |
-|---|---:|---:|---:|---:|---:|---:|
-| `Hello, world!` | 13 | 10.7 µs | **7.5 µs** | **-29.5%** | 16.8 µs | **0.45x (2.2x faster)** |
-| Latin paragraph ×100 | 4,201 | 3.33 ms | **2.36 ms** | **-29.3%** | 4.40 ms | **0.54x (1.9x faster)** |
-| Arabic phrase ×100 | 1,334 | 1.73 ms | **1.24 ms** | **-28.5%** | 1.83 ms | **0.68x (1.5x faster)** |
+| Workload | Count | cozmic | cosmic-text | Time vs cosmic-text |
+|---|---:|---:|---:|---:|
+| `Hello, world!` | 13 | 4.64 µs | 9.13 µs | **0.51x** |
+| Latin paragraph ×100 | 4,201 | 1.34 ms | 2.51 ms | **0.53x** |
+| Arabic phrase ×100 | 1,334 | 726 µs | 1.11 ms | **0.65x** |
+| Mixed English/Arabic ×50 | 2,100 | 934 µs | 1.58 ms | **0.59x** |
+| Moby Dick excerpt | 11,446 | 4.09 ms | 8.07 ms | **0.51x** |
+| `Hello, world!`, run cache warm | 13 | 1.64 µs | 1.85 µs | 0.89x |
+| Latin, run cache warm | 4,201 | 588 µs | 602 µs | 0.98x |
+| Arabic, run cache warm | 1,334 | 261 µs | 236 µs | 1.11x |
+| Mixed, run cache warm | 2,100 | 351 µs | 367 µs | 0.96x |
+| Moby Dick, run cache warm | 11,446 | 1.95 ms | 2.40 ms | 0.81x |
+| Resize (re-wrap shaped Latin) | 4,388 | 128 µs | 111 µs | 1.16x |
+| Toggle an underline | 356 | 6.30 µs | 7.54 µs | 0.84x |
+| Load 7 font files | 7 | 160 µs | 157 µs | 1.02x |
+| Rasterize ASCII at 16px, uncached | 92 | 709 µs | 205 µs | 3.46x |
+| Read those images from the cache | 92 | 1.64 µs | 1.33 µs | 1.23x |
 
-With the default-on O(1) LRU `ShapeRunCache` warm (`zig build bench`), steady-state
-layout is another 2.5–4.8x faster, and toggling text decorations without
-re-shaping (`bench-decoration-toggle`) takes ~15 µs.
+The warm rows compare against upstream built with its default-off
+`shape-run-cache` feature. FreeType hints and oversamples Inter where swash does
+not, which is most of the uncached raster gap; each distinct glyph image pays
+it once. `docs/BENCHMARKS.md` on `dev` has the method and the numbers for
+cozmic-only features (COLRv1 emoji, undo history, bounded image cache).

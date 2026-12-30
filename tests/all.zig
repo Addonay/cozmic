@@ -10,12 +10,15 @@ test {
     _ = @import("decoration_wrap.zig");
     _ = @import("decoration_x_range.zig");
     _ = @import("direction.zig");
+    _ = @import("editor_modified_state.zig");
     _ = @import("ellipsize_rendering.zig");
     _ = @import("fast_path_default_gap.zig");
+    _ = @import("renderer_font_system.zig");
     _ = @import("richtext_layout.zig");
     _ = @import("shaping_and_rendering.zig");
     _ = @import("text_decorations.zig");
     _ = @import("variable_font_weight.zig");
+    _ = @import("variation_isolation.zig");
     _ = @import("wrap_stability.zig");
     _ = @import("wrap_word_fallback.zig");
 }

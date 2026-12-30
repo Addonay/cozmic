@@ -16,36 +16,77 @@ zig build bench -- --format json     # one JSON row per line
 zig build bench -- --iter 10 --warmup 2
 zig build bench-matched              # Zig half of the matched comparison
 zig build bench-memory               # heap use per phase
+zig build bench-extras               # features upstream does not have
+python3 tools/bench_matched.py       # build + run both matched halves
 zig build bench-compare              # cozmic vs cosmic-text criterion join
 ```
 
 ## Matched comparison (the like-for-like number)
 
 `benches/matched.zig` and `benches/upstream/matched_probe.rs` do identical
-work: a fresh `Buffer` per iteration, word wrap at 80px, the Inter face, run
-cache off, 5 discarded warmups and 100 timed iterations. `tools/bench_matched.py`
-runs both serially three times and **fails unless glyph counts and advance-width
-sums are identical** across engines, so the ratios compare equal output.
+work row for row with the same vendored fonts: 5 discarded warmups and 100
+timed iterations, reporting the median. `tools/bench_matched.py` builds both,
+runs them serially for five trials, and **fails unless glyph counts and
+advance-width sums are identical** across engines, so the ratios compare equal
+output. The two raster rows compare image counts only, because FreeType and
+swash produce different pixels.
 
-Latest run: Linux x86-64, Zig 0.17.1, bundled HarfBuzz 14.1.0 / FreeType 2.14.3
-(matched cold-layout runs with run cache off, identical glyph counts and
-advance-width sums):
+Latest run: Ryzen 5 5625U, Linux x86-64, Zig 0.17.1, bundled HarfBuzz 14.1.0 /
+FreeType 2.14.3, against cosmic-text `f9a7e68`. Below 1.00x cozmic is faster.
 
-| Workload | Glyphs | cozmic 0.2.0 | cozmic 0.3.0 | vs 0.2.0 | cosmic-text (ref) | vs cosmic-text |
-|---|---:|---:|---:|---:|---:|---:|
-| `Hello, world!` | 13 | 10.7 µs | **7.5 µs** | **-29.5%** | 16.8 µs | **0.45x (2.2x faster)** |
-| Latin paragraph ×100 | 4,201 | 3.33 ms | **2.36 ms** | **-29.3%** | 4.40 ms | **0.54x (1.9x faster)** |
-| Arabic phrase ×100 | 1,334 | 1.73 ms | **1.24 ms** | **-28.5%** | 1.83 ms | **0.68x (1.5x faster)** |
+| Workload | Count | cozmic | cosmic-text | Time vs cosmic-text |
+|---|---:|---:|---:|---:|
+| `Hello, world!` | 13 | 4.64 µs | 9.13 µs | **0.51x** |
+| Latin paragraph ×100 | 4,201 | 1.34 ms | 2.51 ms | **0.53x** |
+| Arabic phrase ×100 | 1,334 | 726 µs | 1.11 ms | **0.65x** |
+| Mixed English/Arabic ×50 | 2,100 | 934 µs | 1.58 ms | **0.59x** |
+| Moby Dick excerpt | 11,446 | 4.09 ms | 8.07 ms | **0.51x** |
+| `Hello, world!`, run cache warm | 13 | 1.64 µs | 1.85 µs | 0.89x |
+| Latin, run cache warm | 4,201 | 588 µs | 602 µs | 0.98x |
+| Arabic, run cache warm | 1,334 | 261 µs | 236 µs | 1.11x |
+| Mixed, run cache warm | 2,100 | 351 µs | 367 µs | 0.96x |
+| Moby Dick, run cache warm | 11,446 | 1.95 ms | 2.40 ms | 0.81x |
+| Resize (re-wrap shaped Latin) | 4,388 | 128 µs | 111 µs | 1.16x |
+| Toggle an underline | 356 | 6.30 µs | 7.54 µs | 0.84x |
+| Load 7 font files | 7 | 160 µs | 157 µs | 1.02x |
+| Rasterize ASCII at 16px, uncached | 92 | 709 µs | 205 µs | 3.46x |
+| Read those images from the cache | 92 | 1.64 µs | 1.33 µs | 1.23x |
 
-With the default-on O(1) LRU shaped-run cache warm (`zig build bench`), steady-state
-layout drops another 2.5–4.8x (`small` ~2.5 µs, `hello-mixed` 11.6k glyphs ~3.6 ms,
-`arabic` ~0.16 ms), and toggling text decorations without reshaping
-(`bench-decoration-toggle`) takes ~15 µs.
+Reading it:
+
+- **Cold layout** (a fresh buffer, run cache off) is where cozmic leads, at
+  about half to two thirds of upstream's time.
+- **Warm run cache** is close to a tie. Upstream has the same cache behind its
+  default-off `shape-run-cache` feature, so those rows compare against a build
+  with it enabled. Cozmic enables it by default and bounds it.
+- **Resize** is slower: re-wrapping already shaped text costs about 16% more.
+- **Uncached rasterizing** is slower, at about 7.7 µs per glyph against 2.2 µs.
+  FreeType autohints Inter and oversamples glyphs flagged as overlapping;
+  swash does neither. Each distinct glyph image pays this once, then comes
+  from `SwashCache`.
+
+Absolute times are not comparable with the 0.3.0 table, which was measured
+under different machine conditions.
+
+## Cozmic-only features (`bench-extras`)
+
+`benches/extras.zig` times what upstream has no counterpart for, or ships only
+behind its `vi` feature:
+
+| Feature | Result |
+|---|---:|
+| COLRv1 color emoji at 64px, uncached | 73.9 µs |
+| `edit.History` undo + redo of a line in a 100-line document | 1.01 µs |
+| `Buffer.measure` over 11,446 laid-out glyphs | 2.70 µs |
+| `SwashCache` after producing 60.7 MiB of glyph images | 28.7 MiB kept (32 MiB cap) |
+
+Upstream shapes the same COLRv1 emoji but its image has no visible pixels
+(`COLRV1` line of the probe), and its image cache has no size limit. The COLRv1
+row needs Fedora's `google-noto-color-emoji-fonts` and is skipped without it.
 
 ## Memory
 
-Peak process RSS on the matched run: cozmic 5.3 MiB, cosmic-text 5.3 MiB.
-Of cozmic's, 1.3 MiB is heap; cosmic-text's heap is 1.7 MiB.
+Peak process RSS on the matched run: cozmic 10.3 MiB, cosmic-text 10.2 MiB.
 
 What keeps it small:
 
@@ -66,15 +107,13 @@ the matched workload:
 
 | Phase | Live | Peak | Allocs |
 |---|---:|---:|---:|
-| `tests/fonts` registered (7 faces, lazy) | 4 KiB | 5 KiB | 93 |
-| Latin ×100 shaped + laid out (run cache on) | 983 KiB | 983 KiB | 2,548 |
-| Arabic ×100 shaped + laid out (run cache on) | 431 KiB | 983 KiB | 2,991 |
-| Latin ×100 shaped + laid out (run cache off) | 1,071 KiB | 1,075 KiB | 5,033 *(was 13,386)* |
+| `tests/fonts` registered (7 faces, lazy) | 4 KiB | 5 KiB | 95 |
+| Latin ×100 shaped + laid out (run cache on) | 983 KiB | 983 KiB | 2,550 |
+| Arabic ×100 shaped + laid out (run cache on) | 431 KiB | 983 KiB | 2,993 |
+| Latin ×100 shaped + laid out (run cache off) | 1,071 KiB | 1,075 KiB | 5,035 |
 
 The laid-out heap is dominated by per-glyph records (88-byte shaped glyph +
 80-byte layout glyph), which match upstream's Rust structs field for field.
-
-To reproduce, see the build steps at the top of `tools/bench_matched.py`.
 
 ## Criterion join (`bench-compare`)
 
@@ -92,7 +131,7 @@ Standard rows **disable** the shaped-run cache so they compare like-for-like
 with cosmic-text, whose `shape-run-cache` feature is default-off. Rows
 suffixed `(run-cache warm)` enable it: the warmup pass fills the cache and the
 timed iterations measure steady state — what an editor or frame loop pays
-after the first render (typically 2–4x faster than cold).
+after the first render (typically 2–3x faster than cold).
 
 The cache is **enabled by default for library consumers**. It lives on the
 shaper backend, persists across buffers and frames, and lets the advanced path

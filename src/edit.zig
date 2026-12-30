@@ -1303,7 +1303,8 @@ pub const Editor = struct {
 
     /// Render selection highlights, the cursor, text decorations, and glyphs
     /// from the buffer's laid-out runs through the canonical
-    /// `render.Renderer` (upstream `Editor::render`, editor.rs:85-170).
+    /// `render.Renderer` (upstream `Editor::render`). `font_system_` is handed
+    /// to every glyph call.
     ///
     /// The caller must shape first (`shapeAsNeeded`, [`draw`], or
     /// `Buffer.shapeUntilScroll`), mirroring the upstream contract; unshaped
@@ -1316,6 +1317,7 @@ pub const Editor = struct {
     /// than silently dropping a run's highlight/cursor/decorations.
     pub fn render(
         self: *const Editor,
+        font_system_: *FontSystem,
         renderer: Renderer,
         text_color: Color,
         cursor_color: Color,
@@ -1328,6 +1330,7 @@ pub const Editor = struct {
         while (runs.next()) |run| {
             try renderLayoutRun(
                 self.allocator,
+                font_system_,
                 renderer,
                 &run,
                 &self.cursor,
@@ -1360,6 +1363,7 @@ pub const Editor = struct {
         try self.bufferMut().shapeUntilScroll(font_system_, false);
         var legacy = render_mod.LegacyRenderer.init(cache, callback);
         try self.render(
+            font_system_,
             legacy.renderer(),
             text_color,
             cursor_color,
@@ -1372,6 +1376,7 @@ pub const Editor = struct {
 /// Render one laid-out run in upstream order (editor.rs:95-168).
 fn renderLayoutRun(
     allocator: Allocator,
+    font_system_: *FontSystem,
     renderer: Renderer,
     run: *const buffer_mod.LayoutRun,
     cursor: *const Cursor,
@@ -1447,7 +1452,7 @@ fn renderLayoutRun(
             }
         }
 
-        renderer.glyph(physical_glyph, glyph_color);
+        renderer.glyph(font_system_, physical_glyph, glyph_color);
     }
 }
 
@@ -1645,7 +1650,7 @@ const TestRenderer = struct {
         };
     }
 
-    fn glyphCb(ctx: *anyopaque, physical: layout.PhysicalGlyph, color: Color) void {
+    fn glyphCb(ctx: *anyopaque, _: *FontSystem, physical: layout.PhysicalGlyph, color: Color) void {
         const self: *TestRenderer = @ptrCast(@alignCast(ctx));
         self.events.append(self.allocator, .{
             .kind = .glyph,
@@ -2277,7 +2282,7 @@ test "render highlights selection and cursor" {
 
     var tr = TestRenderer.init(alloc);
     defer tr.deinit();
-    try ed.render(tr.renderer(), testColor(1), testColor(2), testColor(3), testColor(4));
+    try ed.render(&tfs.font_system, tr.renderer(), testColor(1), testColor(2), testColor(3), testColor(4));
     try std.testing.expect(!tr.append_failed);
 
     // Upstream order: selection rect(s), cursor rect, decoration rect(s),
@@ -2357,7 +2362,7 @@ test "render empty interior line highlights full width" {
 
     var tr = TestRenderer.init(alloc);
     defer tr.deinit();
-    try ed.render(tr.renderer(), testColor(1), testColor(2), testColor(3), testColor(4));
+    try ed.render(&tfs.font_system, tr.renderer(), testColor(1), testColor(2), testColor(3), testColor(4));
 
     var saw_full = false;
     for (tr.events.items) |ev| {
@@ -2389,7 +2394,7 @@ test "render decorations emit rects" {
 
     var tr = TestRenderer.init(alloc);
     defer tr.deinit();
-    try ed.render(tr.renderer(), testColor(9), testColor(2), testColor(3), testColor(4));
+    try ed.render(&tfs.font_system, tr.renderer(), testColor(9), testColor(2), testColor(3), testColor(4));
     try std.testing.expect(!tr.append_failed);
 
     // Underline decoration uses the default text color and precedes glyphs.
@@ -2438,7 +2443,7 @@ test "render RTL cursor and selection mirror without underflow" {
 
     var tr = TestRenderer.init(alloc);
     defer tr.deinit();
-    try ed.render(tr.renderer(), testColor(1), testColor(2), testColor(3), testColor(4));
+    try ed.render(&tfs.font_system, tr.renderer(), testColor(1), testColor(2), testColor(3), testColor(4));
     try std.testing.expect(!tr.append_failed);
 
     // Cursor rect at the mirrored x on line 0 (height = run line height).
@@ -2500,7 +2505,7 @@ test "render without selection or cursor draws only text and decorations" {
 
     var tr = TestRenderer.init(alloc);
     defer tr.deinit();
-    try ed.render(tr.renderer(), testColor(9), testColor(2), testColor(3), testColor(4));
+    try ed.render(&tfs.font_system, tr.renderer(), testColor(9), testColor(2), testColor(3), testColor(4));
     try std.testing.expect(!tr.append_failed);
 
     // No selection anywhere, exactly one cursor rect (line 0).
@@ -2534,17 +2539,17 @@ test "render empty editor draws nothing" {
     defer ed.deinit();
     var tr = TestRenderer.init(alloc);
     defer tr.deinit();
+    var tfs = try TestFontSystem.init(alloc);
+    defer tfs.deinit();
 
     // Unshaped: `layoutRuns` yields nothing, so neither does render.
-    try ed.render(tr.renderer(), testColor(1), testColor(2), testColor(3), testColor(4));
+    try ed.render(&tfs.font_system, tr.renderer(), testColor(1), testColor(2), testColor(3), testColor(4));
     try std.testing.expectEqual(@as(usize, 0), tr.events.items.len);
 
     // A shaped empty line is a real run; upstream's `cursor_glyph` returns
     // (0, 0) for an empty glyph list, so only the 1px caret is drawn.
-    var tfs = try TestFontSystem.init(alloc);
-    defer tfs.deinit();
     try shapeEditor(&ed, &tfs.font_system);
-    try ed.render(tr.renderer(), testColor(1), testColor(2), testColor(3), testColor(4));
+    try ed.render(&tfs.font_system, tr.renderer(), testColor(1), testColor(2), testColor(3), testColor(4));
     try std.testing.expectEqual(@as(usize, 1), tr.events.items.len);
     const ev = tr.events.items[0];
     try std.testing.expectEqual(EventKind.rect, ev.kind);
@@ -2568,7 +2573,7 @@ test "draw forwards render rectangles through LegacyRenderer" {
     try shapeEditor(&ed, &tfs.font_system);
     var direct = TestRenderer.init(alloc);
     defer direct.deinit();
-    try ed.render(direct.renderer(), testColor(1), testColor(2), testColor(3), testColor(4));
+    try ed.render(&tfs.font_system, direct.renderer(), testColor(1), testColor(2), testColor(3), testColor(4));
     var direct_rects: usize = 0;
     for (direct.events.items) |ev| {
         if (ev.kind == .rect) direct_rects += 1;

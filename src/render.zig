@@ -7,6 +7,9 @@ const std = @import("std");
 const layout = @import("layout.zig");
 const attrs = @import("attrs.zig");
 const swash_cache = @import("swash_cache.zig");
+const font_system = @import("font_system.zig");
+
+const FontSystem = font_system.FontSystem;
 
 /// RGBA color, canonical owner `attrs.Color`.
 pub const Color = attrs.Color;
@@ -84,16 +87,18 @@ pub const Renderer = struct {
     pub const VTable = struct {
         /// Render a rectangle at x, y with size w, h and the given color.
         rectangle: *const fn (ctx: *anyopaque, x: i32, y: i32, w: u32, h: u32, color: Color) void,
-        /// Render a physical glyph with the given color.
-        glyph: *const fn (ctx: *anyopaque, glyph: layout.PhysicalGlyph, color: Color) void,
+        /// Render a physical glyph with the given color. `fs` is the font
+        /// system driving the render (upstream #544), so implementations can
+        /// resolve or rasterize the glyph without storing their own pointer.
+        glyph: *const fn (ctx: *anyopaque, fs: *FontSystem, glyph: layout.PhysicalGlyph, color: Color) void,
     };
 
     pub fn rectangle(self: Renderer, x: i32, y: i32, w: u32, h: u32, color: Color) void {
         self.vtable.rectangle(self.ctx, x, y, w, h, color);
     }
 
-    pub fn glyph(self: Renderer, physical_glyph: layout.PhysicalGlyph, color: Color) void {
-        self.vtable.glyph(self.ctx, physical_glyph, color);
+    pub fn glyph(self: Renderer, fs: *FontSystem, physical_glyph: layout.PhysicalGlyph, color: Color) void {
+        self.vtable.glyph(self.ctx, fs, physical_glyph, color);
     }
 };
 
@@ -120,7 +125,7 @@ pub const Callback = struct {
         self.call(self.ctx, x, y, w, h, color);
     }
 
-    fn callbackGlyph(ctx: *anyopaque, glyph: layout.PhysicalGlyph, color: Color) void {
+    fn callbackGlyph(ctx: *anyopaque, _: *FontSystem, glyph: layout.PhysicalGlyph, color: Color) void {
         _ = ctx;
         _ = glyph;
         _ = color;
@@ -129,8 +134,9 @@ pub const Callback = struct {
     }
 };
 
-/// Port of cosmic-text `LegacyRenderer` (render.rs:127-156): turns glyph
-/// raster pixels from `SwashCache` into 1x1 rectangle callbacks.
+/// Port of cosmic-text `LegacyRenderer`: turns glyph raster pixels from
+/// `SwashCache` into 1x1 rectangle callbacks. The font system argument is
+/// unused because `SwashCache` rasterizes through its own `Raster` adapter.
 ///
 /// The callback runs while the `SwashCache` is borrowed; it must not recurse
 /// into the same cache.
@@ -162,7 +168,7 @@ pub const LegacyRenderer = struct {
         self.callback.call(self.callback.ctx, x, y, w, h, color);
     }
 
-    fn glyph(ctx: *anyopaque, physical_glyph: layout.PhysicalGlyph, color: Color) void {
+    fn glyph(ctx: *anyopaque, _: *FontSystem, physical_glyph: layout.PhysicalGlyph, color: Color) void {
         const self: *LegacyRenderer = @ptrCast(@alignCast(ctx));
         self.glyph_x = physical_glyph.x;
         self.glyph_y = physical_glyph.y;
@@ -327,7 +333,7 @@ const MockRenderer = struct {
                     }
                 }.f,
                 .glyph = struct {
-                    fn f(ctx: *anyopaque, glyph: layout.PhysicalGlyph, color: Color) void {
+                    fn f(ctx: *anyopaque, _: *FontSystem, glyph: layout.PhysicalGlyph, color: Color) void {
                         _ = glyph;
                         _ = color;
                         const m: *MockRenderer = @ptrCast(@alignCast(ctx));
@@ -682,7 +688,10 @@ test "LegacyRenderer turns cached mask pixels into 1x1 rects at glyph origin" {
     var mock = MockRenderer.init(std.testing.allocator);
     defer mock.deinit();
     var legacy = LegacyRenderer.init(&cache, .{ .ctx = &mock, .call = mockRectCallback });
+    var fs = try FontSystem.init(std.testing.allocator);
+    defer fs.deinit();
     legacy.renderer().glyph(
+        &fs,
         .{ .cache_key = key, .x = 100, .y = 50 },
         col(0x11223344),
     );
@@ -734,7 +743,9 @@ test "Callback renderer forwards rectangles and drops glyphs" {
     var cb = Callback{ .ctx = &mock, .call = mockRectCallback };
     const r = cb.renderer();
     r.rectangle(1, 2, 3, 4, col(0xABCDEF01));
-    r.glyph(.{ .cache_key = undefined, .x = 0, .y = 0 }, col(0x1));
+    var fs = try FontSystem.init(std.testing.allocator);
+    defer fs.deinit();
+    r.glyph(&fs, .{ .cache_key = undefined, .x = 0, .y = 0 }, col(0x1));
     try std.testing.expect(!mock.append_failed);
     try std.testing.expectEqual(@as(usize, 1), mock.rects.items.len);
     try std.testing.expectEqual(@as(usize, 0), mock.glyphs);

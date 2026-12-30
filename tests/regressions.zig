@@ -333,7 +333,9 @@ test "audit 3: LegacyRenderer passes color-font channels through unchanged" {
 
     var legacy = c.render.LegacyRenderer.init(&cache, .{ .ctx = &collected, .call = Collected.rect });
     const pg = c.layout.PhysicalGlyph{ .x = 0, .y = 0, .cache_key = key };
-    legacy.renderer().vtable.glyph(legacy.renderer().ctx, pg, c.Color.rgb(255, 255, 255));
+    var fs = try c.FontSystem.init(a);
+    defer fs.deinit();
+    legacy.renderer().vtable.glyph(legacy.renderer().ctx, &fs, pg, c.Color.rgb(255, 255, 255));
 
     try std.testing.expectEqual(@as(usize, 1), collected.pixels.items.len);
     try std.testing.expectEqual(c.Color.rgba(200, 100, 50, 255), collected.pixels.items[0]);
