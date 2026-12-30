@@ -5,7 +5,7 @@
 //! prints nothing else.
 use cosmic_text::{
     fontdb, Attrs, AttrsList, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache,
-    UnderlineStyle, Wrap,
+    UnderlineStyle, Weight, Wrap,
 };
 use std::time::Instant;
 
@@ -73,6 +73,40 @@ fn layout(fs: &mut FontSystem, name: &str, text: &str) {
     timer.report(name, totals);
 }
 
+#[repr(C)]
+struct MallInfo {
+    arena: usize,
+    ordblks: usize,
+    smblks: usize,
+    hblks: usize,
+    hblkhd: usize,
+    usmblks: usize,
+    fsmblks: usize,
+    uordblks: usize,
+    fordblks: usize,
+    keepcost: usize,
+}
+
+extern "C" {
+    fn mallinfo2() -> MallInfo;
+}
+
+fn heap_in_use() -> usize {
+    let info = unsafe { mallinfo2() };
+    info.uordblks + info.hblkhd
+}
+
+fn held(fs: &mut FontSystem, name: &str, text: &str) {
+    let before = heap_in_use();
+    let mut b = Buffer::new_empty(Metrics::new(10.0, 10.0));
+    b.set_wrap(Wrap::Word);
+    b.set_size(Some(80.0), None);
+    b.set_text(text, &inter(), Shaping::Advanced, None);
+    b.shape_until_scroll(fs, false);
+    let bytes = heap_in_use() - before;
+    println!("HELD {name} bytes={bytes} glyphs={}", sum(&b).0);
+}
+
 fn resize(fs: &mut FontSystem, text: &str) {
     let mut b = Buffer::new_empty(Metrics::new(10.0, 10.0));
     b.set_wrap(Wrap::Word);
@@ -128,10 +162,10 @@ fn load_fonts() {
     timer.report("load_fonts", totals);
 }
 
-fn raster(fs: &mut FontSystem) {
+fn raster(fs: &mut FontSystem, name: &str, attrs: &Attrs) {
     let text: String = ('!'..='~').collect();
     let mut b = Buffer::new_empty(Metrics::new(16.0, 20.0));
-    b.set_text(&text, &inter(), Shaping::Advanced, None);
+    b.set_text(&text, attrs, Shaping::Advanced, None);
     b.shape_until_scroll(fs, false);
     let keys: Vec<_> = b
         .layout_runs()
@@ -152,7 +186,7 @@ fn raster(fs: &mut FontSystem) {
         totals = (images, 0.0);
         timer.end(i, start, totals);
     }
-    timer.report("raster_cold", totals);
+    timer.report(&format!("{name}_cold"), totals);
 
     let mut timer = Timer::default();
     for i in 0..WARMUPS + ITERATIONS {
@@ -166,7 +200,7 @@ fn raster(fs: &mut FontSystem) {
         totals = (images, 0.0);
         timer.end(i, start, totals);
     }
-    timer.report("raster_cached", totals);
+    timer.report(&format!("{name}_cached"), totals);
 }
 
 /// Whether upstream draws a COLRv1 emoji at all (`benches/extras.zig` times
@@ -199,18 +233,27 @@ fn main() {
         ("bidi", "Mixed English and العربية النص العربي text. ".repeat(50)),
         ("moby", std::fs::read_to_string("../../benches/data/moby.txt").unwrap()),
     ];
-    if cfg!(feature = "shape-run-cache") {
+    #[cfg(feature = "shape-run-cache")]
+    {
         for (name, text) in &cases {
             layout(&mut fs, &format!("{name}_warm"), text);
         }
+        // Upstream has no `clear`; trimming twice with no grace empties it.
+        fs.shape_run_cache.trim(0);
+        fs.shape_run_cache.trim(0);
+        held(&mut fs, "moby_and_cache", &cases[4].1);
         return;
     }
+    #[allow(unreachable_code)]
     for (name, text) in &cases {
         layout(&mut fs, name, text);
     }
+    held(&mut fs, "latin", &latin);
+    held(&mut fs, "moby", &cases[4].1);
     resize(&mut fs, &latin);
     decoration_toggle(&mut fs);
     load_fonts();
-    raster(&mut fs);
+    raster(&mut fs, "raster", &inter());
+    raster(&mut fs, "raster_hinted", &Attrs::new().family(Family::Name("Fira Mono")).weight(Weight::MEDIUM));
     colr_v1();
 }
