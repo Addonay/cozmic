@@ -123,6 +123,17 @@ pub const Raster = struct {
     /// keys contain font ids, so consumers also track this revision to avoid
     /// retaining images or outlines from a previous font at the same id.
     generation: u64 = 0,
+    /// Run FreeType's autohinter on fonts that ship no hinting program. Off by
+    /// default, as in swash: it costs more than drawing the glyph. A font's own
+    /// hinting always runs unless `CacheKeyFlags.DISABLE_HINTING` is set.
+    ///
+    /// Set this and `smooth_overlaps` before the first glyph is cached;
+    /// images already cached keep their old look.
+    autohint: bool = false,
+    /// Rasterize outlines the font flags as overlapping at 4x4 and average
+    /// down, which softens the joins between contours. Off by default, as in
+    /// swash.
+    smooth_overlaps: bool = false,
 
     /// Create an empty registry. `deinit` must be called exactly once.
     pub fn init(allocator: std.mem.Allocator) !Raster {
@@ -352,6 +363,8 @@ pub const Raster = struct {
             }
         }
         var load_flags: c_int = raster_ft.FT_LOAD_DEFAULT;
+        if (!self.autohint) load_flags |= raster_ft.FT_LOAD_NO_AUTOHINT;
+        face.smooth_overlaps = self.smooth_overlaps;
         if (flags.contains(glyph_cache.CacheKeyFlags.DISABLE_HINTING)) {
             load_flags |= raster_ft.FT_LOAD_NO_HINTING;
         }
@@ -1358,4 +1371,45 @@ test "rasterize color glyphs as BGRA (static fixtures stay gray)" {
     try testing.expectEqual(raster_ft.FT_PIXEL_MODE_BGRA, colored.pixel_mode);
     try testing.expect(colored.width > 0 and colored.height > 0);
     try testing.expect(countNonZero(colored.bitmap) > 0);
+}
+
+test "autohint and smooth_overlaps are opt-in; a font's own hinting is not" {
+    const allocator = std.testing.allocator;
+    const no_hinting = glyph_cache.CacheKeyFlags.DISABLE_HINTING;
+    const Case = struct { file: []const u8, hints_itself: bool, overlaps: bool };
+    for ([_]Case{
+        .{ .file = "Inter-Regular.ttf", .hints_itself = false, .overlaps = true },
+        .{ .file = "InterVariable.ttf", .hints_itself = false, .overlaps = false },
+        .{ .file = "FiraMono-Medium.ttf", .hints_itself = true, .overlaps = false },
+    }) |case| {
+        const path = try std.fmt.allocPrint(allocator, "tests/fonts/{s}", .{case.file});
+        defer allocator.free(path);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .unlimited);
+        defer allocator.free(bytes);
+        var raster = try Raster.init(allocator);
+        defer raster.deinit();
+        try raster.addFont(1, bytes, 0);
+
+        const plain = try hashAscii(&raster, .{});
+        const unhinted = try hashAscii(&raster, no_hinting);
+        if (case.hints_itself) try std.testing.expect(plain != unhinted);
+
+        raster.autohint = true;
+        try std.testing.expectEqual(!case.hints_itself, plain != try hashAscii(&raster, .{}));
+        raster.autohint = false;
+        raster.smooth_overlaps = true;
+        try std.testing.expectEqual(case.overlaps, plain != try hashAscii(&raster, .{}));
+        raster.smooth_overlaps = false;
+        try std.testing.expectEqual(plain, try hashAscii(&raster, .{}));
+    }
+}
+
+/// Hash of the first hundred glyphs' pixels at 16px.
+fn hashAscii(raster: *Raster, flags: glyph_cache.CacheKeyFlags) !u64 {
+    var h = std.hash.Wyhash.init(0);
+    for (1..101) |glyph| {
+        const image = (try raster.rasterize(1, @intCast(glyph), 16, 400, 0, 0, flags)).?;
+        for (0..image.height) |y| h.update(image.rowSlice(@intCast(y)));
+    }
+    return h.final();
 }

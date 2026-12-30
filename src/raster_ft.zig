@@ -54,6 +54,9 @@ const swash_cache_mod = @import("swash_cache.zig");
 pub const FT_LOAD_DEFAULT: c_int = c.FT_LOAD_DEFAULT;
 /// `FT_LOAD_NO_HINTING` (combine with `FT_LOAD_NO_AUTOHINT` for unhinted).
 pub const FT_LOAD_NO_HINTING: c_int = @intCast(c.FT_LOAD_NO_HINTING);
+/// `FT_LOAD_NO_AUTOHINT`: run a font's own hinting program, but never
+/// FreeType's autohinter on fonts that ship without one.
+pub const FT_LOAD_NO_AUTOHINT: c_int = @intCast(c.FT_LOAD_NO_AUTOHINT);
 /// `FT_LOAD_RENDER`: render the glyph into `slot.bitmap` while loading.
 pub const FT_LOAD_RENDER: c_int = @intCast(c.FT_LOAD_RENDER);
 /// `FT_LOAD_NO_BITMAP`: ignore embedded bitmap strikes, keep outlines.
@@ -233,6 +236,9 @@ pub const Face = struct {
     /// Scale ratio `requested_font_size / selected_strike_px` when `setCharSize`
     /// fell back to a fixed bitmap strike (CBDT/sbix); `1.0` for scalable faces.
     strike_scale: f32 = 1.0,
+    /// Oversample outlines the font flags as overlapping (see
+    /// `font_raster.Raster.smooth_overlaps`).
+    smooth_overlaps: bool = false,
 
     /// Raw C `FT_Face`, borrowed. For callers that need to hand the handle to
     /// other C libraries (e.g. HarfBuzz); prefer the methods below.
@@ -495,6 +501,9 @@ pub const Face = struct {
         const slot = self.handle.handle.*.glyph;
         if (slot == null) return error.FreeTypeFailure;
         if (slot.*.format != FT_GLYPH_FORMAT_BITMAP) {
+            // The flag makes FreeType rasterize at 4x4 and average down, at
+            // several times the cost of a plain nonzero fill.
+            if (!self.smooth_overlaps) slot.*.outline.flags &= ~@as(c_int, c.FT_OUTLINE_OVERLAP);
             const render_code = c.FT_Render_Glyph(slot, @intCast(c.FT_RENDER_MODE_NORMAL));
             if (render_code != c.FT_Err_Ok) return ftError(render_code);
         }
