@@ -149,8 +149,8 @@ fn checkLayout(
     }
 }
 
-test "wrap stability: stable_wrap" {
-    const alloc = std.testing.allocator;
+/// Runs the whole matrix for one wrap mode and returns the number of checks.
+fn checkWrapMode(alloc: std.mem.Allocator, wrap: cozmic.Wrap) !usize {
     var fs = try fonts.fontSystem(alloc);
     defer fs.deinit();
 
@@ -186,7 +186,6 @@ test "wrap stability: stable_wrap" {
     var paragraphs = cozmic.bidi_para.BidiParagraphs.init(hello_sample);
     while (paragraphs.next()) |paragraph| try cases.append(alloc, paragraph);
 
-    const wraps = [_]cozmic.Wrap{ .none, .glyph, .word, .word_or_glyph };
     // Upstream TODO: `Align::Justified` is intentionally absent.
     const aligns = [_]?cozmic.Align{ null, .left, .right, .center, .end };
     const start_widths = [_]?f32{
@@ -201,7 +200,7 @@ test "wrap stability: stable_wrap" {
 
     const variants_per_case = 3; // text, text + 12 spaces, text + 4 spaces.
     const expected_checks =
-        cases.items.len * variants_per_case * wraps.len * aligns.len * start_widths.len;
+        cases.items.len * variants_per_case * aligns.len * start_widths.len;
     var checks_run: usize = 0;
 
     for (cases.items) |text| {
@@ -229,21 +228,56 @@ test "wrap stability: stable_wrap" {
                 try line.build(alloc, adapter, &build_buf, variant, &attrs, .advanced, 8, .auto);
             }
 
-            for (wraps) |wrap| {
-                for (aligns) |align_opt| {
-                    for (start_widths) |start_width_opt| {
-                        var shape_buf = shape.ShapeBuffer.init();
-                        defer shape_buf.deinit(alloc);
-                        try checkLayout(alloc, &line, &shape_buf, variant, wrap, align_opt, start_width_opt, &checks_run);
-                    }
+            for (aligns) |align_opt| {
+                for (start_widths) |start_width_opt| {
+                    var shape_buf = shape.ShapeBuffer.init();
+                    defer shape_buf.deinit(alloc);
+                    try checkLayout(alloc, &line, &shape_buf, variant, wrap, align_opt, start_width_opt, &checks_run);
                 }
             }
         }
     }
 
     // Guard against silently shrinking the matrix: every upstream
-    // (text variant, wrap, align, start width) combination must run.
+    // (text variant, align, start width) combination must run.
     try std.testing.expectEqual(expected_checks, checks_run);
+    return checks_run;
+}
+
+/// One wrap mode on its own thread, with its own leak-checked allocator and
+/// `FontSystem`; the modes share nothing mutable.
+const WrapWorker = struct {
+    wrap: cozmic.Wrap,
+    result: anyerror!usize = error.NotRun,
+    leaked: bool = false,
+
+    fn run(self: *WrapWorker) void {
+        var gpa: std.heap.DebugAllocator(.{}) = .init;
+        self.result = checkWrapMode(gpa.allocator(), self.wrap);
+        self.leaked = gpa.deinit() == .leak;
+    }
+};
+
+test "wrap stability: stable_wrap" {
+    var workers = [_]WrapWorker{
+        .{ .wrap = .none },
+        .{ .wrap = .glyph },
+        .{ .wrap = .word },
+        .{ .wrap = .word_or_glyph },
+    };
+    {
+        var threads: [workers.len]std.Thread = undefined;
+        var spawned: usize = 0;
+        defer for (threads[0..spawned]) |thread| thread.join();
+        for (&workers) |*worker| {
+            threads[spawned] = try std.Thread.spawn(.{}, WrapWorker.run, .{worker});
+            spawned += 1;
+        }
+    }
+    for (workers) |worker| {
+        try std.testing.expect(try worker.result > 0);
+        try std.testing.expect(!worker.leaked);
+    }
 }
 
 test "wrap stability: extra line" {
