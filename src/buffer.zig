@@ -1501,7 +1501,7 @@ pub const Buffer = struct {
         while (it.next()) |run| {
             for (run.glyphs) |glyph| {
                 const physical = glyph.physical(0, run.line_y, 1.0);
-                renderer.glyph(font_system_, physical, glyph.color_opt orelse color);
+                renderer.glyph(font_system_, physical, glyph.style.color_opt orelse color);
             }
             // Decorations after glyphs so strikethrough covers them.
             render_mod.renderDecoration(renderer, renderRunView(run), color);
@@ -2696,12 +2696,9 @@ test "real RTL geometry: Hebrew levels and wrap" {
 test "highlight splits a multi-grapheme cluster at cluster-relative offsets" {
     // One "fi" ligature glyph covering bytes 0..2, 20px wide.
     const glyph: LayoutGlyph = .{
+        .style = &.{ .font_size = 16 },
         .start = 0,
         .end = 2,
-        .font_size = 16,
-        .font_weight = attrs_mod.Weight.normal,
-        .line_height_opt = null,
-        .font_id = 0,
         .glyph_id = 1,
         .x = 0,
         .y = 0,
@@ -2709,9 +2706,6 @@ test "highlight splits a multi-grapheme cluster at cluster-relative offsets" {
         .level = 0,
         .x_offset = 0,
         .y_offset = 0,
-        .color_opt = null,
-        .metadata = 0,
-        .cache_key_flags = .{},
     };
     const run: LayoutRun = .{
         .line_i = 0,

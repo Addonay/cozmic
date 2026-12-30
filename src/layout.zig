@@ -40,44 +40,90 @@ pub fn levelIsLtr(level: Level) bool {
     return level % 2 == 0;
 }
 
+/// What a run of laid out glyphs has in common.
+///
+/// Neighbouring glyphs nearly always share all of this, so each layout keeps
+/// one copy per distinct style and glyphs point at it.
+pub const GlyphStyle = struct {
+    /// Font size of the glyph.
+    font_size: f32 = 0,
+    /// Line height of the glyph, overrides buffer setting.
+    line_height_opt: ?f32 = null,
+    /// Font id of the glyph (placeholder `u32`; see `FontId` TODO).
+    font_id: FontId = 0,
+    /// Font weight of the glyph.
+    font_weight: Weight = WEIGHT_NORMAL,
+    /// Optional color override.
+    color_opt: ?Color = null,
+    /// Metadata from `Attrs`.
+    metadata: usize = 0,
+    /// Cache key flags.
+    cache_key_flags: CacheKeyFlags = .{},
+    /// Ascender in pixels (`font_size * ascent`, upstream `b07cb90`).
+    ascender: f32 = 0,
+    /// Descender in pixels (`font_size * descent`, upstream `b07cb90`).
+    descender: f32 = 0,
+};
+
+/// The styles of one laid out paragraph, shared by its `LayoutLine`s and freed
+/// with the last of them.
+pub const GlyphStyles = struct {
+    refs: std.atomic.Value(u32),
+    len: u32,
+
+    const header = std.mem.alignForward(usize, @sizeOf(GlyphStyles), @alignOf(GlyphStyle));
+    const alignment: std.mem.Alignment = .fromByteUnits(@max(@alignOf(GlyphStyles), @alignOf(GlyphStyle)));
+
+    /// One reference, held by the caller; the items start undefined.
+    pub fn create(allocator: std.mem.Allocator, count: usize) std.mem.Allocator.Error!*GlyphStyles {
+        const bytes = try allocator.alignedAlloc(u8, alignment, header + count * @sizeOf(GlyphStyle));
+        const self: *GlyphStyles = @ptrCast(bytes.ptr);
+        self.* = .{ .refs = .init(1), .len = @intCast(count) };
+        return self;
+    }
+
+    pub fn items(self: *GlyphStyles) []GlyphStyle {
+        const base: [*]align(alignment.toByteUnits()) u8 = @ptrCast(@alignCast(self));
+        const first: [*]GlyphStyle = @ptrCast(@alignCast(base + header));
+        return first[0..self.len];
+    }
+
+    pub fn retain(self: *GlyphStyles) *GlyphStyles {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    pub fn release(self: *GlyphStyles, allocator: std.mem.Allocator) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        const base: [*]align(alignment.toByteUnits()) u8 = @ptrCast(@alignCast(self));
+        allocator.free(base[0 .. header + self.len * @sizeOf(GlyphStyle)]);
+    }
+};
+
 /// A laid out glyph.
 pub const LayoutGlyph = struct {
+    /// Font, size, color and the rest of what this glyph shares with its
+    /// neighbours. Owned by the `LayoutLine` the glyph came from: copy the
+    /// style, not just the glyph, to keep it past the line's next layout.
+    style: *const GlyphStyle,
     /// Start index of cluster in original line.
-    start: usize,
+    start: u32,
     /// End index of cluster in original line.
-    end: usize,
-    /// Font size of the glyph.
-    font_size: f32,
-    /// Font weight of the glyph.
-    font_weight: Weight,
-    /// Line height of the glyph, overrides buffer setting.
-    line_height_opt: ?f32,
-    /// Font id of the glyph (placeholder `u32`; see `FontId` TODO).
-    font_id: FontId,
-    /// Glyph id within the font.
-    glyph_id: u16,
+    end: u32,
     /// X offset of hitbox.
     x: f32,
     /// Y offset of hitbox.
     y: f32,
     /// Width of hitbox.
     w: f32,
-    /// Unicode BiDi embedding level; LTR when divisible by 2.
-    level: Level,
     /// X offset in line (logical units; see `physical`).
     x_offset: f32,
     /// Y offset in line (logical units; see `physical`).
     y_offset: f32,
-    /// Optional color override.
-    color_opt: ?Color,
-    /// Metadata from `Attrs`.
-    metadata: usize,
-    /// Cache key flags.
-    cache_key_flags: CacheKeyFlags,
-    /// Ascender in pixels (`font_size * ascent`, upstream `b07cb90`).
-    ascender: f32 = 0,
-    /// Descender in pixels (`font_size * descent`, upstream `b07cb90`).
-    descender: f32 = 0,
+    /// Glyph id within the font.
+    glyph_id: u16,
+    /// Unicode BiDi embedding level; LTR when divisible by 2.
+    level: Level,
 
     /// Convert to integer `PhysicalGlyph` for rendering.
     ///
@@ -85,18 +131,18 @@ pub const LayoutGlyph = struct {
     /// `90a0548` without `mul_add`): X is binned + offset via `CacheKey::new`,
     /// Y is truncated (hinted) before binning.
     pub fn physical(self: LayoutGlyph, offset_x: f32, offset_y: f32, scale: f32) PhysicalGlyph {
-        const x_off = self.font_size * self.x_offset;
-        const y_off = self.font_size * self.y_offset;
+        const x_off = self.style.font_size * self.x_offset;
+        const y_off = self.style.font_size * self.y_offset;
         const fx = (self.x + x_off) * scale + offset_x;
         // Hinting snap in Y axis, matching `math::truncf` in cosmic-text.
         const fy = @trunc((self.y - y_off) * scale + offset_y);
         const result = glyph_cache.CacheKey.new(
-            self.font_id,
+            self.style.font_id,
             self.glyph_id,
-            self.font_size * scale,
+            self.style.font_size * scale,
             .{ .x = fx, .y = fy },
-            self.font_weight.value,
-            .{ .bits = self.cache_key_flags.bits },
+            self.style.font_weight.value,
+            .{ .bits = self.style.cache_key_flags.bits },
         );
         return .{ .cache_key = result.key, .x = result.x, .y = result.y };
     }
@@ -171,6 +217,8 @@ pub const LayoutLine = struct {
     glyphs: std.ArrayList(LayoutGlyph),
     /// Text decoration spans covering ranges of glyphs.
     decorations: std.ArrayList(DecorationSpan),
+    /// What `glyphs[i].style` points into; null when the line has no glyphs.
+    styles: ?*GlyphStyles = null,
 
     allocator: std.mem.Allocator,
 
@@ -189,6 +237,8 @@ pub const LayoutLine = struct {
     pub fn deinit(self: *LayoutLine) void {
         self.glyphs.deinit(self.allocator);
         self.decorations.deinit(self.allocator);
+        if (self.styles) |styles| styles.release(self.allocator);
+        self.styles = null;
     }
 };
 
@@ -317,12 +367,9 @@ test "LayoutLine defaults" {
 
 test "LayoutGlyph.physical truncates Y like CacheKey::new positions" {
     const g = LayoutGlyph{
+        .style = &.{ .font_size = 16 },
         .start = 0,
         .end = 1,
-        .font_size = 16,
-        .font_weight = WEIGHT_NORMAL,
-        .line_height_opt = null,
-        .font_id = 0,
         .glyph_id = 0,
         .x = 10.7,
         .y = 20.9,
@@ -330,9 +377,6 @@ test "LayoutGlyph.physical truncates Y like CacheKey::new positions" {
         .level = LEVEL_LTR,
         .x_offset = 0,
         .y_offset = 0,
-        .color_opt = null,
-        .metadata = 0,
-        .cache_key_flags = .{},
     };
     const p = g.physical(0, 0, 1);
     try std.testing.expectEqual(@as(i32, 10), p.x);
@@ -347,12 +391,9 @@ test "LayoutGlyph.physical truncates Y like CacheKey::new positions" {
 test "LayoutGlyph.physical matches glyph_cache.CacheKey.new for 3 samples" {
     const cases = [_]LayoutGlyph{
         .{
+            .style = &.{ .font_size = 16, .font_id = 7, .cache_key_flags = .{ .bits = 1 } },
             .start = 0,
             .end = 1,
-            .font_size = 16,
-            .font_weight = WEIGHT_NORMAL,
-            .line_height_opt = null,
-            .font_id = 7,
             .glyph_id = 42,
             .x = 10.9,
             .y = 20.9,
@@ -360,17 +401,11 @@ test "LayoutGlyph.physical matches glyph_cache.CacheKey.new for 3 samples" {
             .level = LEVEL_LTR,
             .x_offset = 0,
             .y_offset = 0,
-            .color_opt = null,
-            .metadata = 0,
-            .cache_key_flags = .{ .bits = 1 },
         },
         .{
+            .style = &.{ .font_size = 12.5, .font_weight = Weight.bold, .line_height_opt = 18, .font_id = 3, .color_opt = Color.rgb(1, 2, 3), .metadata = 9, .cache_key_flags = .{ .bits = 6 } },
             .start = 2,
             .end = 5,
-            .font_size = 12.5,
-            .font_weight = Weight.bold,
-            .line_height_opt = 18,
-            .font_id = 3,
             .glyph_id = 0,
             .x = -3.3,
             .y = 7.7,
@@ -378,17 +413,11 @@ test "LayoutGlyph.physical matches glyph_cache.CacheKey.new for 3 samples" {
             .level = LEVEL_LTR,
             .x_offset = -0.1,
             .y_offset = 0.1,
-            .color_opt = Color.rgb(1, 2, 3),
-            .metadata = 9,
-            .cache_key_flags = .{ .bits = 6 },
         },
         .{
+            .style = &.{ .font_size = 24, .font_weight = Weight.light, .font_id = 1 },
             .start = 0,
             .end = 3,
-            .font_size = 24,
-            .font_weight = Weight.light,
-            .line_height_opt = null,
-            .font_id = 1,
             .glyph_id = 0xFFFF,
             .x = 100.25,
             .y = -0.5,
@@ -396,9 +425,6 @@ test "LayoutGlyph.physical matches glyph_cache.CacheKey.new for 3 samples" {
             .level = LEVEL_LTR,
             .x_offset = 0.5,
             .y_offset = -0.25,
-            .color_opt = null,
-            .metadata = 0,
-            .cache_key_flags = .{},
         },
     };
     const offsets = [_]struct { x: f32, y: f32, scale: f32 }{
@@ -408,18 +434,18 @@ test "LayoutGlyph.physical matches glyph_cache.CacheKey.new for 3 samples" {
     };
     for (cases, offsets) |g, off| {
         const p = g.physical(off.x, off.y, off.scale);
-        const x_off = g.font_size * g.x_offset;
-        const y_off = g.font_size * g.y_offset;
+        const x_off = g.style.font_size * g.x_offset;
+        const y_off = g.style.font_size * g.y_offset;
         const ref = glyph_cache.CacheKey.new(
-            g.font_id,
+            g.style.font_id,
             g.glyph_id,
-            g.font_size * off.scale,
+            g.style.font_size * off.scale,
             .{
                 .x = (g.x + x_off) * off.scale + off.x,
                 .y = @trunc((g.y - y_off) * off.scale + off.y),
             },
-            g.font_weight.value,
-            .{ .bits = g.cache_key_flags.bits },
+            g.style.font_weight.value,
+            .{ .bits = g.style.cache_key_flags.bits },
         );
         try std.testing.expect(glyph_cache.CacheKey.eql(ref.key, p.cache_key));
         try std.testing.expectEqual(ref.x, p.x);
@@ -431,12 +457,9 @@ test "LayoutGlyph.physical carries subpixel X into the cache key" {
     // 10.9 -> fract >= .875 carries to integer 11 with bin zero;
     // 20.9 -> Y trunc 20 with bin zero (Y is hinted before binning).
     const g = LayoutGlyph{
+        .style = &.{ .font_size = 16, .font_id = 7 },
         .start = 0,
         .end = 1,
-        .font_size = 16,
-        .font_weight = WEIGHT_NORMAL,
-        .line_height_opt = null,
-        .font_id = 7,
         .glyph_id = 42,
         .x = 10.9,
         .y = 20.9,
@@ -444,9 +467,6 @@ test "LayoutGlyph.physical carries subpixel X into the cache key" {
         .level = LEVEL_LTR,
         .x_offset = 0,
         .y_offset = 0,
-        .color_opt = null,
-        .metadata = 0,
-        .cache_key_flags = .{},
     };
     const p = g.physical(0, 0, 1);
     try std.testing.expectEqual(@as(i32, 11), p.x);

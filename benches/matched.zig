@@ -6,6 +6,9 @@
 //! with a glyph count and advance-width sum that must agree across engines.
 //! `raster_*` rows compare glyph counts only: FreeType and swash produce
 //! different pixels.
+//!
+//! `HELD` rows are heap bytes in use because one laid out buffer is alive, read
+//! from glibc's own books, so they include allocator overhead and slack.
 const std = @import("std");
 const c = @import("cozmic");
 const gpa = std.heap.c_allocator;
@@ -79,10 +82,23 @@ pub fn main(init: std.process.Init) !void {
     }
     fs.setRunCacheEnabled(false);
 
+    try held(&fs, "latin", latin, &attrs);
+    try held(&fs, "moby", cases[4].text, &attrs);
+    // Buffer plus run cache, which starts empty here.
+    if (fs.shaper().?.runCache()) |_| return error.CacheStillOn;
+    fs.setRunCacheEnabled(true);
+    fs.shaper().?.runCache().?.clear();
+    try held(&fs, "moby_and_cache", cases[4].text, &attrs);
+    fs.setRunCacheEnabled(false);
+
     try resize(init.io, &fs, latin, &attrs);
     try decorationToggle(init.io, &fs, &attrs);
     try loadFonts(init.io);
-    try raster(init.io, &fs, &attrs);
+    try raster(init.io, &fs, "raster", &attrs);
+    // A font whose own hinting program runs for every glyph.
+    attrs.family = .{ .name = "Fira Mono" };
+    attrs.weight = c.attrs.Weight.medium;
+    try raster(init.io, &fs, "raster_hinted", &attrs);
 }
 
 fn layout(io: std.Io, fs: *c.FontSystem, name: []const u8, text: []const u8, attrs: *const c.Attrs) !void {
@@ -100,6 +116,25 @@ fn layout(io: std.Io, fs: *c.FontSystem, name: []const u8, text: []const u8, att
         timer.end(i, totals);
     }
     timer.report(name, totals);
+}
+
+const MallInfo = extern struct { arena: usize, ordblks: usize, smblks: usize, hblks: usize, hblkhd: usize, usmblks: usize, fsmblks: usize, uordblks: usize, fordblks: usize, keepcost: usize };
+extern "c" fn mallinfo2() MallInfo;
+
+fn heapInUse() usize {
+    const info = mallinfo2();
+    return info.uordblks + info.hblkhd;
+}
+
+fn held(fs: *c.FontSystem, name: []const u8, text: []const u8, attrs: *const c.Attrs) !void {
+    const before = heapInUse();
+    var b = try c.Buffer.initWithAllocator(gpa, c.Metrics.new(10, 10));
+    defer b.deinit();
+    b.setWrap(.word);
+    b.setSize(80, null);
+    try b.setText(text, attrs, .advanced, null);
+    try b.shapeUntilScroll(fs, false);
+    std.debug.print("HELD {s} bytes={d} glyphs={d}\n", .{ name, heapInUse() - before, sum(&b).glyphs });
 }
 
 /// Re-wrap already shaped text, as a window resize does.
@@ -165,7 +200,7 @@ fn loadFonts(io: std.Io) !void {
 }
 
 /// Rasterize printable ASCII at 16px uncached, then read it back cached.
-fn raster(io: std.Io, fs: *c.FontSystem, attrs: *const c.Attrs) !void {
+fn raster(io: std.Io, fs: *c.FontSystem, comptime name: []const u8, attrs: *const c.Attrs) !void {
     var text: [94]u8 = undefined;
     for (&text, 0..) |*byte, i| byte.* = @intCast('!' + i);
     var b = try c.Buffer.initWithAllocator(gpa, c.Metrics.new(16, 20));
@@ -198,7 +233,7 @@ fn raster(io: std.Io, fs: *c.FontSystem, attrs: *const c.Attrs) !void {
         }
         timer.end(i, totals);
     }
-    timer.report("raster_cold", totals);
+    timer.report(name ++ "_cold", totals);
 
     for (0..warmups + iterations) |i| {
         totals = .{};
@@ -209,7 +244,7 @@ fn raster(io: std.Io, fs: *c.FontSystem, attrs: *const c.Attrs) !void {
         }
         timer.end(i, totals);
     }
-    timer.report("raster_cached", totals);
+    timer.report(name ++ "_cached", totals);
 }
 
 fn repeat(a: std.mem.Allocator, text: []const u8, count: usize) ![]u8 {

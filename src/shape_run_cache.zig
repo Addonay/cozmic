@@ -1,17 +1,16 @@
 //! Port of cosmic-text `shape_run_cache.rs` (49 lines).
 //!
-//! Key equality is canonical: `KeyOwned` stores owned `attrs.AttrsOwned`
-//! copies and compares them with `AttrsOwned.eql`, mirroring
+//! Key equality is canonical: entries keep `attrs.AttrsOwned` copies and
+//! compare them with `AttrsOwned.eql`, mirroring
 //! `ShapeRunKey { text, default_attrs, attrs_spans }`
-//! (shape_run_cache.rs:9-13). The backing store is a linear entry list (run
-//! caches are tiny; lookup cost is negligible next to shaping).
+//! (shape_run_cache.rs:9-13).
 //!
-//! `CachedGlyph` is the full `shape.ShapeGlyph`: the advanced path is now
-//! wired through this cache (shape.zig `shapeRunCached`), so a hit must
-//! reproduce every field — a minimal stand-in would drop color, metrics,
-//! weight and font state. This creates a mutual import with `shape.zig`
-//! (which needs this module for the adapter seam); Zig resolves it because
-//! neither type depends on the other at comptime.
+//! A hit reproduces every field of the `shape.ShapeGlyph`s that went in, but
+//! they are stored smaller: a document has thousands of entries and only a few
+//! distinct default attrs and glyph styles, so those are kept once and shared.
+//! This creates a mutual import with `shape.zig` (which needs this module for
+//! the adapter seam); Zig resolves it because neither type depends on the
+//! other at comptime.
 //!
 //! Verbatim semantics preserved from `ShapeRunCache`:
 //! - `get` stamps the entry with the current age and returns it (`None` miss).
@@ -23,9 +22,11 @@
 const std = @import("std");
 const attrs = @import("attrs.zig");
 
-/// Full shaped glyph stored across hits (port decision: store the real
-/// `shape.ShapeGlyph`, mirroring upstream's `Vec<ShapeGlyph>` cache values).
-pub const CachedGlyph = @import("shape.zig").ShapeGlyph;
+/// A shaped glyph as stored; `ShapeRunCache.unpack` restores the full one.
+pub const CachedGlyph = shape.LineGlyph;
+const shape = @import("shape.zig");
+const ShapeGlyph = shape.ShapeGlyph;
+const ShapeStyle = shape.ShapeStyle;
 
 /// Borrowed non-default attrs span: run-relative range plus borrowed attrs.
 /// Mirrors `(Range<usize>, &AttrsOwned)` in `ShapeRunKey` (shape_run_cache.rs:12).
@@ -69,68 +70,127 @@ pub const KeyRef = struct {
     }
 };
 
-/// Owned cache key. `text` and `spans` are heap-owned; each span owns an
-/// `AttrsOwned` clone, so equality is content-based like the Rust derive.
-pub const KeyOwned = struct {
-    text: []u8,
-    default_attrs: attrs.AttrsOwned,
-    spans: []OwnedAttrSpan,
-    /// Mirrors `KeyRef.rtl`; part of equality.
-    rtl: bool = false,
+/// One owned non-default span: run-relative range plus owned attrs.
+const OwnedAttrSpan = struct {
+    start: usize,
+    end: usize,
+    attrs: attrs.AttrsOwned,
+};
 
-    /// One owned span: run-relative range plus owned attrs.
-    pub const OwnedAttrSpan = struct {
-        start: usize,
-        end: usize,
-        attrs: attrs.AttrsOwned,
+/// End of an index list.
+const none = std.math.maxInt(u32);
+
+/// Values many entries share, stored once and reference counted. Entries hold
+/// indices, which stay valid until the last reference goes.
+fn Interned(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        const Item = struct { value: T, refs: u32 };
+
+        items: std.ArrayList(Item) = .empty,
+        /// Released indices, ready for reuse.
+        free: std.ArrayList(u32) = .empty,
+        last: u32 = 0,
+
+        /// How many items a lookup compares before storing a duplicate, which
+        /// keeps inserts O(1) when there are many distinct values.
+        const window = 32;
+
+        fn find(self: *Self, value: *const T) ?u32 {
+            const items = self.items.items;
+            if (self.last < items.len and items[self.last].refs > 0 and items[self.last].value.eql(value)) return self.last;
+            var i = items.len;
+            const stop = i -| window;
+            while (i > stop) {
+                i -= 1;
+                if (items[i].refs > 0 and items[i].value.eql(value)) {
+                    self.last = @intCast(i);
+                    return self.last;
+                }
+            }
+            return null;
+        }
+
+        /// Room for `count` more `put`s and for every index to be released.
+        fn reserve(self: *Self, allocator: std.mem.Allocator, count: usize) !void {
+            try self.items.ensureUnusedCapacity(allocator, count);
+            try self.free.ensureTotalCapacity(allocator, self.items.items.len + count);
+        }
+
+        /// Store `value` with one reference; needs reserved room.
+        fn put(self: *Self, value: T) u32 {
+            const index: u32 = self.free.pop() orelse blk: {
+                _ = self.items.addOneAssumeCapacity();
+                break :blk @intCast(self.items.items.len - 1);
+            };
+            self.items.items[index] = .{ .value = value, .refs = 1 };
+            self.last = index;
+            return index;
+        }
+
+        /// Drop one reference; the value is returned when it was the last.
+        fn release(self: *Self, index: u32) ?T {
+            const item = &self.items.items[index];
+            item.refs -= 1;
+            if (item.refs > 0) return null;
+            self.free.appendAssumeCapacity(index);
+            return item.value;
+        }
+
+        fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            self.items.deinit(allocator);
+            self.free.deinit(allocator);
+        }
     };
+}
 
-    /// Release text, spans, and every owned attrs clone.
-    pub fn deinit(self: *KeyOwned, allocator: std.mem.Allocator) void {
-        self.default_attrs.deinit();
-        for (self.spans) |*span| span.attrs.deinit();
-        allocator.free(self.spans);
-        allocator.free(self.text);
+/// One entry. Its glyphs and then its key text share one allocation.
+const Slot = struct {
+    hash: u64 = 0,
+    age: u64 = 0,
+    data: [*]align(@alignOf(CachedGlyph)) u8 = undefined,
+    glyph_len: u32 = 0,
+    text_len: u32 = 0,
+    /// Owned; empty for runs in plain default attrs, which are most of them.
+    spans: []OwnedAttrSpan = &.{},
+    /// Index into `ShapeRunCache.attrs_pool`.
+    default_attrs: u32 = 0,
+    lru_prev: u32 = none,
+    /// Next least recently used, or next free when not `occupied`.
+    lru_next: u32 = none,
+    rtl: bool = false,
+    occupied: bool = false,
+
+    fn dataLen(glyph_len: usize, text_len: usize) usize {
+        return glyph_len * @sizeOf(CachedGlyph) + text_len;
     }
 
-    /// Value equality against a borrowed key (`ShapeRunKey` `PartialEq`).
-    pub fn eql(a: *const KeyOwned, b: *const KeyRef) bool {
-        if (!std.mem.eql(u8, a.text, b.text)) return false;
-        if (a.rtl != b.rtl) return false;
-        if (!a.default_attrs.eql(b.default_attrs)) return false;
-        if (a.spans.len != b.spans.len) return false;
-        for (a.spans, b.spans) |*x, *y| {
+    fn glyphs(self: *const Slot) []CachedGlyph {
+        const first: [*]CachedGlyph = @ptrCast(self.data);
+        return first[0..self.glyph_len];
+    }
+
+    fn text(self: *const Slot) []u8 {
+        return self.data[dataLen(self.glyph_len, 0)..][0..self.text_len];
+    }
+
+    /// Approximate retained bytes, charged against the cache's byte budget.
+    fn bytes(self: *const Slot) usize {
+        return @sizeOf(Slot) + dataLen(self.glyph_len, self.text_len) +
+            self.spans.len * @sizeOf(OwnedAttrSpan);
+    }
+
+    fn matches(self: *const Slot, pool: *const Interned(attrs.AttrsOwned), key: *const KeyRef) bool {
+        if (!std.mem.eql(u8, self.text(), key.text)) return false;
+        if (self.rtl != key.rtl) return false;
+        if (!pool.items.items[self.default_attrs].value.eql(key.default_attrs)) return false;
+        if (self.spans.len != key.spans.len) return false;
+        for (self.spans, key.spans) |*x, *y| {
             if (x.start != y.start or x.end != y.end) return false;
             if (!x.attrs.eql(y.attrs)) return false;
         }
         return true;
     }
-
-    /// Value equality between two owned keys.
-    pub fn eqlOwned(a: *const KeyOwned, b: *const KeyOwned) bool {
-        if (!std.mem.eql(u8, a.text, b.text)) return false;
-        if (a.rtl != b.rtl) return false;
-        if (!a.default_attrs.eql(&b.default_attrs)) return false;
-        if (a.spans.len != b.spans.len) return false;
-        for (a.spans, b.spans) |*x, *y| {
-            if (x.start != y.start or x.end != y.end) return false;
-            if (!x.attrs.eql(&y.attrs)) return false;
-        }
-        return true;
-    }
-};
-
-const Slot = struct {
-    occupied: bool = false,
-    key: KeyOwned = undefined,
-    hash: u64 = 0,
-    age: u64 = 0,
-    glyphs: []CachedGlyph = &.{},
-    /// Approximate retained bytes, charged against the cache's byte budget.
-    bytes: usize = 0,
-    lru_prev: ?u32 = null,
-    lru_next: ?u32 = null,
-    free_next: ?u32 = null,
 };
 
 const SlotIndexCtx = struct {
@@ -141,13 +201,15 @@ const SlotIndexCtx = struct {
     }
 
     pub fn eql(ctx: @This(), a: u32, b: u32) bool {
-        if (a == b) return true;
-        return ctx.slots[a].key.eqlOwned(&ctx.slots[b].key);
+        // `insert` looks its key up first, so two slots never hold equal keys.
+        _ = ctx;
+        return a == b;
     }
 };
 
 const KeyRefAdapter = struct {
     slots: []const Slot,
+    pool: *const Interned(attrs.AttrsOwned),
     key_hash: u64,
 
     pub fn hash(ctx: @This(), _: *const KeyRef) u64 {
@@ -156,23 +218,8 @@ const KeyRefAdapter = struct {
 
     pub fn eql(ctx: @This(), key: *const KeyRef, slot_idx: u32) bool {
         const slot = &ctx.slots[slot_idx];
-        return slot.hash == ctx.key_hash and slot.key.eql(key);
+        return slot.hash == ctx.key_hash and slot.matches(ctx.pool, key);
     }
-};
-
-/// Approximate heap footprint of one entry.
-fn estimateBytes(text_len: usize, span_count: usize, glyph_count: usize) usize {
-    const attrs_allowance: usize = 256;
-    return @sizeOf(Slot) +
-        text_len +
-        span_count * @sizeOf(OwnedSpanAllowance) +
-        glyph_count * @sizeOf(CachedGlyph) +
-        attrs_allowance;
-}
-
-const OwnedSpanAllowance = struct {
-    start: usize,
-    end: usize,
 };
 
 /// O(1) HashMap + O(1) intrusive doubly-linked LRU shaped-run cache.
@@ -188,15 +235,20 @@ pub const ShapeRunCache = struct {
     slots: std.ArrayList(Slot) = .empty,
     index: std.HashMapUnmanaged(u32, void, SlotIndexCtx, 80) = .empty,
     live_count: usize = 0,
-    free_head: ?u32 = null,
+    free_head: u32 = none,
+    attrs_pool: Interned(attrs.AttrsOwned) = .{},
+    /// What `CachedGlyph.style` indexes; see `unpack`.
+    style_pool: Interned(ShapeStyle) = .{},
     /// Intrusive LRU list: `lru_head` = most recently used, `lru_tail` = least recently used.
-    lru_head: ?u32 = null,
-    lru_tail: ?u32 = null,
-    /// Sum of `Slot.bytes` across occupied slots.
+    lru_head: u32 = none,
+    lru_tail: u32 = none,
+    /// Sum of `Slot.bytes()` across occupied slots.
     bytes: usize = 0,
-    /// Count and byte ceilings applied by `enforceBudget`.
+    /// Count and byte ceilings applied by `enforceBudget`. The count has to fit
+    /// a real document's unique word runs (hello/moby carry 2-8k of them); the
+    /// bytes bound documents of long unique runs, which the count does not.
     max_entries: usize = 16384,
-    max_bytes: usize = 64 * 1024 * 1024,
+    max_bytes: usize = 16 * 1024 * 1024,
 
     pub fn init(allocator: std.mem.Allocator) ShapeRunCache {
         return .{ .allocator = allocator };
@@ -206,23 +258,21 @@ pub const ShapeRunCache = struct {
         self.clear();
         self.index.deinit(self.allocator);
         self.slots.deinit(self.allocator);
+        self.attrs_pool.deinit(self.allocator);
+        self.style_pool.deinit(self.allocator);
     }
 
     /// Drop every entry while keeping backing allocations.
     pub fn clear(self: *ShapeRunCache) void {
         for (self.slots.items) |*s| {
-            if (s.occupied) {
-                s.key.deinit(self.allocator);
-                self.allocator.free(s.glyphs);
-                s.occupied = false;
-            }
+            if (s.occupied) self.freeContents(s);
         }
         self.slots.clearRetainingCapacity();
         self.index.clearRetainingCapacity();
         self.live_count = 0;
-        self.free_head = null;
-        self.lru_head = null;
-        self.lru_tail = null;
+        self.free_head = none;
+        self.lru_head = none;
+        self.lru_tail = none;
         self.bytes = 0;
     }
 
@@ -241,28 +291,26 @@ pub const ShapeRunCache = struct {
 
     fn unlinkLru(self: *ShapeRunCache, idx: u32) void {
         const s = &self.slots.items[idx];
-        const prev = s.lru_prev;
-        const next = s.lru_next;
-        if (prev) |p| {
-            self.slots.items[p].lru_next = next;
+        if (s.lru_prev != none) {
+            self.slots.items[s.lru_prev].lru_next = s.lru_next;
         } else {
-            self.lru_head = next;
+            self.lru_head = s.lru_next;
         }
-        if (next) |n| {
-            self.slots.items[n].lru_prev = prev;
+        if (s.lru_next != none) {
+            self.slots.items[s.lru_next].lru_prev = s.lru_prev;
         } else {
-            self.lru_tail = prev;
+            self.lru_tail = s.lru_prev;
         }
-        s.lru_prev = null;
-        s.lru_next = null;
+        s.lru_prev = none;
+        s.lru_next = none;
     }
 
     fn pushLruFront(self: *ShapeRunCache, idx: u32) void {
         const s = &self.slots.items[idx];
-        s.lru_prev = null;
+        s.lru_prev = none;
         s.lru_next = self.lru_head;
-        if (self.lru_head) |h| {
-            self.slots.items[h].lru_prev = idx;
+        if (self.lru_head != none) {
+            self.slots.items[self.lru_head].lru_prev = idx;
         } else {
             self.lru_tail = idx;
         }
@@ -279,98 +327,132 @@ pub const ShapeRunCache = struct {
         if (self.live_count == 0) return null;
         return self.index.getKeyAdapted(key, KeyRefAdapter{
             .slots = self.slots.items,
+            .pool = &self.attrs_pool,
             .key_hash = key_hash,
         });
     }
 
-    /// Get cache item in O(1), updating age and LRU position if found.
-    pub fn get(self: *ShapeRunCache, key: *const KeyRef) ?[]CachedGlyph {
+    /// Get cache item in O(1), updating age and LRU position if found. The
+    /// slice is borrowed until the next `insert`, `trim` or eviction.
+    pub fn get(self: *ShapeRunCache, key: *const KeyRef) ?[]const CachedGlyph {
         if (self.live_count == 0) return null;
         const h = key.hash();
         const idx = self.findSlot(key, h) orelse return null;
         self.slots.items[idx].age = self.now;
         self.touchLru(idx);
-        return self.slots.items[idx].glyphs;
+        return self.slots.items[idx].glyphs();
     }
 
-    /// Deep-copy a borrowed key into an owned one (text, attrs, spans).
-    fn cloneKey(self: *ShapeRunCache, key: *const KeyRef) !KeyOwned {
-        const text_copy = try self.allocator.dupe(u8, key.text);
-        errdefer self.allocator.free(text_copy);
-        var default_copy = try key.default_attrs.clone_with(self.allocator);
-        errdefer default_copy.deinit();
-        const spans_copy = try self.allocator.alloc(KeyOwned.OwnedAttrSpan, key.spans.len);
-        errdefer self.allocator.free(spans_copy);
+    /// The full form of a glyph from `get`.
+    pub fn unpack(self: *const ShapeRunCache, glyph: *const CachedGlyph) ShapeGlyph {
+        return glyph.unpack(&self.style_pool.items.items[glyph.style].value);
+    }
+
+    fn cloneSpans(self: *ShapeRunCache, spans: []const AttrSpan) ![]OwnedAttrSpan {
+        const copy = try self.allocator.alloc(OwnedAttrSpan, spans.len);
+        errdefer self.allocator.free(copy);
         var initialized: usize = 0;
-        errdefer for (spans_copy[0..initialized]) |*span| span.attrs.deinit();
-        for (key.spans, 0..) |span, i| {
-            spans_copy[i] = .{
-                .start = span.start,
-                .end = span.end,
-                .attrs = try span.attrs.clone_with(self.allocator),
-            };
-            initialized = i + 1;
+        errdefer for (copy[0..initialized]) |*span| span.attrs.deinit();
+        for (spans, copy) |*from, *to| {
+            to.* = .{ .start = from.start, .end = from.end, .attrs = try from.attrs.clone_with(self.allocator) };
+            initialized += 1;
         }
-        return .{ .text = text_copy, .default_attrs = default_copy, .spans = spans_copy, .rtl = key.rtl };
+        return copy;
     }
 
-    /// Insert cache item with current age, cloning key and glyphs.
-    /// Overwrites any existing entry for `key` in O(1) without cloning the key.
-    pub fn insert(self: *ShapeRunCache, key: *const KeyRef, glyphs: []const CachedGlyph) !void {
+    /// Insert cache item with current age, copying key and glyphs. Glyph
+    /// offsets are run-relative. Replaces any existing entry for `key`.
+    pub fn insert(self: *ShapeRunCache, key: *const KeyRef, glyphs: []const ShapeGlyph) !void {
         const h = key.hash();
-        const entry_bytes = estimateBytes(key.text.len, key.spans.len, glyphs.len);
-        if (self.findSlot(key, h)) |idx| {
-            const glyphs_copy = try self.allocator.dupe(CachedGlyph, glyphs);
-            const s = &self.slots.items[idx];
-            self.allocator.free(s.glyphs);
-            self.bytes -= s.bytes;
-            s.glyphs = glyphs_copy;
-            s.age = self.now;
-            s.bytes = entry_bytes;
-            self.bytes += entry_bytes;
-            self.touchLru(idx);
-            return;
-        }
+        if (self.findSlot(key, h)) |idx| self.releaseSlot(idx);
 
-        var owned_key = try self.cloneKey(key);
-        errdefer owned_key.deinit(self.allocator);
-        const glyphs_copy = try self.allocator.dupe(CachedGlyph, glyphs);
-        errdefer self.allocator.free(glyphs_copy);
-
-        // Allocate a slot (reusing free list or appending) before updating `index`.
-        const reused = self.free_head != null;
-        const idx: u32 = if (self.free_head) |fh| blk: {
-            self.free_head = self.slots.items[fh].free_next;
-            break :blk fh;
-        } else blk: {
-            const next_idx: u32 = @intCast(self.slots.items.len);
-            try self.slots.append(self.allocator, .{});
-            break :blk next_idx;
-        };
+        // Everything that can fail comes first; the rest only commits.
+        const data = try self.allocator.alignedAlloc(
+            u8,
+            .of(CachedGlyph),
+            // Never zero, so `data` is always a real allocation.
+            @max(Slot.dataLen(glyphs.len, key.text.len), 1),
+        );
+        errdefer self.allocator.free(data);
+        const spans = try self.cloneSpans(key.spans);
         errdefer {
-            if (reused) {
-                self.slots.items[idx].free_next = self.free_head;
-                self.free_head = idx;
-            } else {
-                _ = self.slots.pop();
-            }
+            for (spans) |*span| span.attrs.deinit();
+            self.allocator.free(spans);
         }
+        var style_runs: usize = 0;
+        for (glyphs, 0..) |*g, i| {
+            if (i == 0 or !g.style().eql(&glyphs[i - 1].style())) style_runs += 1;
+        }
+        try self.style_pool.reserve(self.allocator, style_runs);
+        try self.attrs_pool.reserve(self.allocator, 1);
+        try self.index.ensureUnusedCapacityContext(self.allocator, 1, .{ .slots = self.slots.items });
+        if (self.free_head == none) try self.slots.ensureUnusedCapacity(self.allocator, 1);
+        const known_attrs = self.attrs_pool.find(key.default_attrs);
+        const attrs_index = if (known_attrs) |i| blk: {
+            self.attrs_pool.items.items[i].refs += 1;
+            break :blk i;
+        } else self.attrs_pool.put(try key.default_attrs.clone_with(self.allocator));
 
-        self.slots.items[idx] = .{
-            .occupied = true,
-            .key = owned_key,
+        const idx: u32 = if (self.free_head != none) blk: {
+            const head = self.free_head;
+            self.free_head = self.slots.items[head].lru_next;
+            break :blk head;
+        } else blk: {
+            _ = self.slots.addOneAssumeCapacity();
+            break :blk @intCast(self.slots.items.len - 1);
+        };
+        const s = &self.slots.items[idx];
+        s.* = .{
             .hash = h,
             .age = self.now,
-            .glyphs = glyphs_copy,
-            .bytes = entry_bytes,
+            .data = data.ptr,
+            .glyph_len = @intCast(glyphs.len),
+            .text_len = @intCast(key.text.len),
+            .spans = spans,
+            .default_attrs = attrs_index,
+            .rtl = key.rtl,
+            .occupied = true,
         };
-        self.index.putContext(self.allocator, idx, {}, SlotIndexCtx{ .slots = self.slots.items }) catch |err| {
-            self.slots.items[idx].occupied = false;
-            return err;
-        };
+        @memcpy(s.text(), key.text);
+        var style: ShapeStyle = undefined;
+        var style_index: u32 = 0;
+        for (glyphs, s.glyphs(), 0..) |*g, *out, i| {
+            const next = g.style();
+            // One reference per run of equal styles, mirrored by
+            // `freeContents`. A run that repeats the previous index cannot
+            // happen: equal neighbours are one run.
+            if (i == 0 or !next.eql(&style)) {
+                if (self.style_pool.find(&next)) |found| {
+                    self.style_pool.items.items[found].refs += 1;
+                    style_index = found;
+                } else {
+                    style_index = self.style_pool.put(next);
+                }
+                style = next;
+            }
+            out.* = g.pack(style_index);
+        }
+        self.index.putAssumeCapacityNoClobberContext(idx, {}, .{ .slots = self.slots.items });
         self.pushLruFront(idx);
         self.live_count += 1;
-        self.bytes += entry_bytes;
+        self.bytes += s.bytes();
+    }
+
+    /// Free what an occupied slot owns, leaving it unoccupied.
+    fn freeContents(self: *ShapeRunCache, s: *Slot) void {
+        var previous: u32 = none;
+        for (s.glyphs()) |*g| {
+            if (g.style != previous) _ = self.style_pool.release(g.style);
+            previous = g.style;
+        }
+        if (self.attrs_pool.release(s.default_attrs)) |value| {
+            var owned = value;
+            owned.deinit();
+        }
+        for (s.spans) |*span| span.attrs.deinit();
+        self.allocator.free(s.spans);
+        self.allocator.free(s.data[0..@max(Slot.dataLen(s.glyph_len, s.text_len), 1)]);
+        s.occupied = false;
     }
 
     fn releaseSlot(self: *ShapeRunCache, idx: u32) void {
@@ -378,13 +460,9 @@ pub const ShapeRunCache = struct {
         std.debug.assert(removed);
         self.unlinkLru(idx);
         const s = &self.slots.items[idx];
-        self.bytes -= s.bytes;
-        s.key.deinit(self.allocator);
-        self.allocator.free(s.glyphs);
-        s.occupied = false;
-        s.glyphs = &.{};
-        s.bytes = 0;
-        s.free_next = self.free_head;
+        self.bytes -= s.bytes();
+        self.freeContents(s);
+        s.lru_next = self.free_head;
         self.free_head = idx;
         self.live_count -= 1;
     }
@@ -394,8 +472,7 @@ pub const ShapeRunCache = struct {
         while (self.live_count > 1 and
             (self.live_count > self.max_entries or self.bytes > self.max_bytes))
         {
-            const victim = self.lru_tail orelse break;
-            self.releaseSlot(victim);
+            self.releaseSlot(self.lru_tail);
         }
     }
 
@@ -439,13 +516,13 @@ const TestKey = struct {
     }
 };
 
-fn testGlyphs() [1]CachedGlyph {
-    return [_]CachedGlyph{testGlyph(0, 5, 42, 0.6)};
+fn testGlyphs() [1]ShapeGlyph {
+    return [_]ShapeGlyph{testGlyph(0, 5, 42, 0.6)};
 }
 
 /// Test glyph literal helper: fills the full `ShapeGlyph` fields the cache
-/// now stores, with the identity fields under test supplied explicitly.
-fn testGlyph(start: usize, end: usize, glyph_id: u16, x_advance: f32) CachedGlyph {
+/// takes, with the identity fields under test supplied explicitly.
+fn testGlyph(start: usize, end: usize, glyph_id: u16, x_advance: f32) ShapeGlyph {
     return .{
         .start = start,
         .end = end,
@@ -491,8 +568,8 @@ test "insert overwrites existing key" {
     defer c.deinit();
     var tk = try TestKey.init();
     defer tk.deinit();
-    const g1 = [_]CachedGlyph{testGlyph(0, 1, 1, 0.5)};
-    const g2 = [_]CachedGlyph{ testGlyph(0, 1, 2, 0.5), testGlyph(1, 2, 3, 0.5) };
+    const g1 = [_]ShapeGlyph{testGlyph(0, 1, 1, 0.5)};
+    const g2 = [_]ShapeGlyph{ testGlyph(0, 1, 2, 0.5), testGlyph(1, 2, 3, 0.5) };
     try c.insert(&tk.ref("ab", &.{}), &g1);
     try c.insert(&tk.ref("ab", &.{}), &g2);
     try std.testing.expectEqual(@as(usize, 1), c.len());
@@ -506,7 +583,7 @@ test "trim retains age+keep>=now then bumps clock" {
     defer c.deinit();
     var tk = try TestKey.init();
     defer tk.deinit();
-    const g = [_]CachedGlyph{testGlyph(0, 1, 9, 1.0)};
+    const g = [_]ShapeGlyph{testGlyph(0, 1, 9, 1.0)};
     try c.insert(&tk.ref("a", &.{}), &g); // stamped age 0, now 0
     c.trim(0); // 0+0>=0 retain; now -> 1
     try std.testing.expectEqual(@as(usize, 1), c.len());
@@ -521,7 +598,7 @@ test "get refreshes entry so trim keeps it" {
     defer c.deinit();
     var tk = try TestKey.init();
     defer tk.deinit();
-    const g = [_]CachedGlyph{testGlyph(0, 1, 9, 1.0)};
+    const g = [_]ShapeGlyph{testGlyph(0, 1, 9, 1.0)};
     try c.insert(&tk.ref("a", &.{}), &g); // age 0
     c.trim(5); // retain; now -> 1
     _ = c.get(&tk.ref("a", &.{})); // bump entry to age 1
@@ -550,7 +627,7 @@ test "keys distinguish default attrs, spans, and compare by content" {
     defer owned_span.deinit();
     const spans = [_]AttrSpan{.{ .start = 0, .end = 1, .attrs = &owned_span }};
 
-    const g = [_]CachedGlyph{testGlyph(0, 1, 1, 1.0)};
+    const g = [_]ShapeGlyph{testGlyph(0, 1, 1, 1.0)};
     try c.insert(&tk.ref("a", &.{}), &g);
     try std.testing.expect(c.get(&tk_bold.ref("a", &.{})) == null);
     try std.testing.expect(c.get(&tk.ref("a", &spans)) == null);
@@ -563,7 +640,7 @@ test "enforceBudget bounds the entry count during a cold burst" {
     c.max_entries = 64;
     var tk = try TestKey.init();
     defer tk.deinit();
-    const g = [_]CachedGlyph{testGlyph(0, 1, 1, 0.5)};
+    const g = [_]ShapeGlyph{testGlyph(0, 1, 1, 0.5)};
     var text: [32]u8 = undefined;
     // Every insert shares one age, which is exactly the case the old
     // `trim(run_cache_max / 2)` policy failed to bound.
@@ -587,7 +664,7 @@ test "enforceBudget bounds retained bytes for long runs" {
     var text: [4096]u8 = undefined;
     const long_run = text[0..4000];
     @memset(long_run, 'x');
-    var glyphs: [512]CachedGlyph = undefined;
+    var glyphs: [512]ShapeGlyph = undefined;
     for (&glyphs, 0..) |*g, i| g.* = testGlyph(i, i + 1, 1, 0.5);
 
     for (0..200) |i| {
@@ -611,7 +688,7 @@ test "enforceBudget keeps a repeatedly used run resident" {
     var hot: [32]u8 = undefined;
     var cold: [32]u8 = undefined;
     const hot_text = try std.fmt.bufPrint(&hot, "hot", .{});
-    const hot_glyphs = [_]CachedGlyph{testGlyph(0, 3, 42, 0.5)};
+    const hot_glyphs = [_]ShapeGlyph{testGlyph(0, 3, 42, 0.5)};
     try c.insert(&tk.ref(hot_text, &.{}), &hot_glyphs);
 
     for (0..200) |i| {
@@ -630,7 +707,7 @@ test "byte accounting stays consistent across insert, trim and clear" {
     defer c.deinit();
     var tk = try TestKey.init();
     defer tk.deinit();
-    const g = [_]CachedGlyph{testGlyph(0, 1, 1, 0.5)};
+    const g = [_]ShapeGlyph{testGlyph(0, 1, 1, 0.5)};
     try std.testing.expectEqual(@as(usize, 0), c.bytesUsed());
     try c.insert(&tk.ref("a", &.{}), &g);
     const one = c.bytesUsed();
@@ -655,8 +732,8 @@ test "keys distinguish shaping direction" {
     var tk = try TestKey.init();
     defer tk.deinit();
 
-    const ltr = [_]CachedGlyph{testGlyph(0, 1, 7, 1.0)};
-    const rtl = [_]CachedGlyph{testGlyph(0, 1, 9, 1.0)};
+    const ltr = [_]ShapeGlyph{testGlyph(0, 1, 7, 1.0)};
+    const rtl = [_]ShapeGlyph{testGlyph(0, 1, 9, 1.0)};
     try c.insert(&tk.ref("abc", &.{}), &ltr);
     try c.insert(&tk.refRtl("abc", &.{}), &rtl);
     try std.testing.expectEqual(@as(usize, 2), c.len());
@@ -667,4 +744,52 @@ test "keys distinguish shaping direction" {
     var tk2 = try TestKey.init();
     defer tk2.deinit();
     try std.testing.expect(c.get(&tk2.refRtl("zzz", &.{})) == null);
+}
+
+test "entries share default attrs and styles, freed with the last one" {
+    var c = ShapeRunCache.init(std.testing.allocator);
+    defer c.deinit();
+    var tk = try TestKey.init();
+    defer tk.deinit();
+    // Styles alternate, so one entry references each of them twice.
+    var glyphs = [_]ShapeGlyph{ testGlyph(0, 1, 1, 1), testGlyph(1, 2, 2, 1), testGlyph(2, 3, 3, 1), testGlyph(3, 4, 4, 1) };
+    glyphs[1].metadata = 7;
+    glyphs[3].metadata = 7;
+    try c.insert(&tk.ref("a", &.{}), &glyphs);
+    try c.insert(&tk.ref("b", &.{}), &glyphs);
+    try std.testing.expectEqual(@as(usize, 1), c.attrs_pool.items.items.len);
+    try std.testing.expectEqual(@as(usize, 2), c.style_pool.items.items.len);
+
+    // Every field survives the round trip, through a replacement as well.
+    try c.insert(&tk.ref("b", &.{}), &glyphs);
+    const stored = c.get(&tk.ref("b", &.{})).?;
+    for (glyphs, stored) |want, *got| try std.testing.expectEqualDeep(want, c.unpack(got));
+
+    c.trim(0);
+    c.trim(0);
+    try std.testing.expectEqual(@as(usize, 0), c.len());
+    try std.testing.expectEqual(@as(usize, 2), c.style_pool.free.items.len);
+    // Released places are reused, not added to.
+    try c.insert(&tk.ref("c", &.{}), &glyphs);
+    try std.testing.expectEqual(@as(usize, 2), c.style_pool.items.items.len);
+    try std.testing.expectEqual(@as(usize, 1), c.attrs_pool.items.items.len);
+}
+
+test "insert leaves the cache consistent when allocation fails" {
+    var tk = try TestKey.init();
+    defer tk.deinit();
+    const glyphs = testGlyphs();
+    var fail_at: usize = 0;
+    while (true) : (fail_at += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_at });
+        var c = ShapeRunCache.init(failing.allocator());
+        defer c.deinit();
+        c.insert(&tk.ref("a", &.{}), &glyphs) catch {
+            try std.testing.expectEqual(@as(usize, 0), c.len());
+            try std.testing.expectEqual(@as(usize, 0), c.bytesUsed());
+            continue;
+        };
+        try std.testing.expectEqual(@as(usize, 1), c.len());
+        break;
+    }
 }

@@ -867,7 +867,7 @@ test "adding a font can make previously missing coverage available" {
     var it_after = after.layoutRuns();
     const after_run = it_after.next().?;
     try std.testing.expect(after_run.glyphs[0].glyph_id != 0);
-    try std.testing.expectEqual(arabic_id, after_run.glyphs[0].font_id);
+    try std.testing.expectEqual(arabic_id, after_run.glyphs[0].style.font_id);
 }
 
 test "audit 5: FontSystem registration invalidates the shaped-run cache" {
@@ -1030,7 +1030,7 @@ test "audit 7: a byte budget bounds long unique runs" {
     defer list.deinit();
 
     var buf: [8192]u8 = undefined;
-    var glyphs: [256]c.shape_run_cache.CachedGlyph = undefined;
+    var glyphs: [256]c.shape.ShapeGlyph = undefined;
     for (&glyphs, 0..) |*g, i| g.* = .{
         .start = i,
         .end = i + 1,
@@ -1270,7 +1270,7 @@ fn shapedFamily(fs: *c.FontSystem, family: []const u8, text: []const u8) ![]cons
     try buf.shapeUntilScroll(fs, false);
     var it = buf.layoutRuns();
     const run = it.next() orelse return error.TestUnexpectedResult;
-    const face = fs.db.face(run.glyphs[0].font_id) orelse return error.TestUnexpectedResult;
+    const face = fs.db.face(run.glyphs[0].style.font_id) orelse return error.TestUnexpectedResult;
     return face.families[0];
 }
 

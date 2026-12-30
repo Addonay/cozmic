@@ -25,13 +25,14 @@ keycodes, clipboard services, or a GPU device.
   edits), hit testing, caret/selection geometry, rich text, and full `Editor` with
   bounded `edit.History` undo/redo + save points.
 - **Faster cold layout than upstream**: with identical glyphs and advance sums,
-  cozmic lays out fresh text in **0.51x–0.65x** of COSMIC Text's time (~1.5x–2x
-  faster). A bounded O(1) LRU `ShapeRunCache` is on by default and makes
-  repeated text another 2–3x faster. Uncached glyph rasterizing is slower than
-  upstream; see [Benchmarks](#benchmarks).
-- **Low memory footprint**: memory-mapped shared `font_blob.Blob` handles per
-  font file (zero prefault, shared across shaper and rasterizer), O(1) lookups,
-  and a bounded 32 MiB `SwashCache` glyph image budget.
+  cozmic lays out fresh text in **0.47x–0.56x** of COSMIC Text's time (~2x
+  faster) and rasterizes glyphs in 0.42x–0.57x. A bounded O(1) LRU
+  `ShapeRunCache` is on by default and makes repeated text another 2–3x faster;
+  see [Benchmarks](#benchmarks).
+- **Low memory footprint**: a laid-out buffer holds about a **quarter** of
+  COSMIC Text's heap (~95 bytes per glyph against ~390). Fonts are
+  memory-mapped shared `font_blob.Blob` handles (zero prefault, shared across
+  shaper and rasterizer), and `SwashCache` glyph images have a 32 MiB budget.
 
 ## License and attribution
 
@@ -86,24 +87,32 @@ counts and advance-width sums. Below 1.00x cozmic is faster.
 
 | Workload | Count | cozmic | cosmic-text | Time vs cosmic-text |
 |---|---:|---:|---:|---:|
-| `Hello, world!` | 13 | 4.64 µs | 9.13 µs | **0.51x** |
-| Latin paragraph ×100 | 4,201 | 1.34 ms | 2.51 ms | **0.53x** |
-| Arabic phrase ×100 | 1,334 | 726 µs | 1.11 ms | **0.65x** |
-| Mixed English/Arabic ×50 | 2,100 | 934 µs | 1.58 ms | **0.59x** |
-| Moby Dick excerpt | 11,446 | 4.09 ms | 8.07 ms | **0.51x** |
-| `Hello, world!`, run cache warm | 13 | 1.64 µs | 1.85 µs | 0.89x |
-| Latin, run cache warm | 4,201 | 588 µs | 602 µs | 0.98x |
-| Arabic, run cache warm | 1,334 | 261 µs | 236 µs | 1.11x |
-| Mixed, run cache warm | 2,100 | 351 µs | 367 µs | 0.96x |
-| Moby Dick, run cache warm | 11,446 | 1.95 ms | 2.40 ms | 0.81x |
-| Resize (re-wrap shaped Latin) | 4,388 | 128 µs | 111 µs | 1.16x |
-| Toggle an underline | 356 | 6.30 µs | 7.54 µs | 0.84x |
-| Load 7 font files | 7 | 160 µs | 157 µs | 1.02x |
-| Rasterize ASCII at 16px, uncached | 92 | 709 µs | 205 µs | 3.46x |
-| Read those images from the cache | 92 | 1.64 µs | 1.33 µs | 1.23x |
+| `Hello, world!` | 13 | 4.95 µs | 10.2 µs | **0.48x** |
+| Latin paragraph ×100 | 4,201 | 1.35 ms | 2.80 ms | **0.48x** |
+| Arabic phrase ×100 | 1,334 | 711 µs | 1.26 ms | **0.56x** |
+| Mixed English/Arabic ×50 | 2,100 | 956 µs | 1.76 ms | **0.54x** |
+| Moby Dick excerpt | 11,446 | 4.23 ms | 9.01 ms | **0.47x** |
+| `Hello, world!`, run cache warm | 13 | 1.78 µs | 2.05 µs | 0.87x |
+| Latin, run cache warm | 4,201 | 597 µs | 671 µs | 0.89x |
+| Arabic, run cache warm | 1,334 | 209 µs | 264 µs | 0.79x |
+| Mixed, run cache warm | 2,100 | 345 µs | 411 µs | 0.84x |
+| Moby Dick, run cache warm | 11,446 | 1.86 ms | 2.69 ms | **0.69x** |
+| Resize (re-wrap shaped Latin) | 4,388 | 81.2 µs | 124 µs | **0.66x** |
+| Toggle an underline | 356 | 5.24 µs | 8.63 µs | **0.61x** |
+| Load 7 font files | 7 | 180 µs | 173 µs | 1.04x |
+| Rasterize Inter ASCII at 16px, uncached | 92 | 130 µs | 229 µs | **0.57x** |
+| Read those images from the cache | 92 | 1.14 µs | 1.52 µs | 0.75x |
+| Rasterize Fira Mono ASCII (hinted font) | 94 | 1.24 ms | 2.98 ms | **0.42x** |
+| Read those images from the cache | 94 | 1.18 µs | 1.57 µs | 0.75x |
 
 The warm rows compare against upstream built with its default-off
-`shape-run-cache` feature. FreeType hints and oversamples Inter where swash does
-not, which is most of the uncached raster gap; each distinct glyph image pays
-it once. `docs/BENCHMARKS.md` on `dev` has the method and the numbers for
+`shape-run-cache` feature.
+
+| Heap held | Glyphs | cozmic | cosmic-text | Memory vs cosmic-text |
+|---|---:|---:|---:|---:|
+| Latin paragraph ×100, laid out | 4,201 | 356 KiB | 1,491 KiB | **0.24x** |
+| Moby Dick excerpt, laid out | 11,446 | 1,058 KiB | 4,333 KiB | **0.24x** |
+| Moby Dick excerpt plus its run cache | 11,446 | 1,236 KiB | 5,022 KiB | **0.25x** |
+
+`docs/BENCHMARKS.md` on `dev` has the method and the numbers for
 cozmic-only features (COLRv1 emoji, undo history, bounded image cache).

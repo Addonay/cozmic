@@ -13,6 +13,7 @@ test {
     _ = @import("editor_modified_state.zig");
     _ = @import("ellipsize_rendering.zig");
     _ = @import("fast_path_default_gap.zig");
+    _ = @import("memory_footprint.zig");
     _ = @import("renderer_font_system.zig");
     _ = @import("richtext_layout.zig");
     _ = @import("shaping_and_rendering.zig");

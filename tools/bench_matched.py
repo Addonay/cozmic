@@ -31,17 +31,20 @@ RUST_WARM = REF / 'target/run-cache/release/cozmic-matched'
 
 
 def build():
-    # Building the step also runs the Zig half once.
-    subprocess.run(['zig', 'build', 'bench-matched'], cwd=ROOT, check=True, capture_output=True)
     probe = REF / 'src/bin/cozmic-matched.rs'
     created_dir = not probe.parent.exists()
     probe.parent.mkdir(exist_ok=True)
     probe.write_bytes((ROOT / 'benches/upstream/matched_probe.rs').read_bytes())
     cargo = ['cargo', 'build', '--quiet', '--release', '--bin', 'cozmic-matched']
     try:
-        subprocess.run(cargo, cwd=REF, check=True)
-        subprocess.run(cargo + ['--features', 'shape-run-cache', '--target-dir', 'target/run-cache'],
-                       cwd=REF, check=True)
+        # Building the Zig step also runs that half once.
+        builds = [subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL) for cmd, cwd in [
+            (['zig', 'build', 'bench-matched'], ROOT),
+            (cargo, REF),
+            (cargo + ['--features', 'shape-run-cache', '--target-dir', 'target/run-cache'], REF),
+        ]]
+        if any([b.wait() for b in builds]):
+            raise SystemExit('a build failed')
     finally:
         # Leave the reference checkout clean so `git pull` keeps working.
         probe.unlink()
@@ -57,7 +60,9 @@ def run(binary, cwd):
     rows = {name: dict(median_ns=int(ns), glyphs=int(glyphs), width_sum=float(width))
             for name, ns, glyphs, width in re.findall(
                 r'MATCHED (\w+) median_ns=(\d+) glyphs=(\d+) width_sum=([\d.]+)', body)}
-    return rows, rss, re.findall(r'COLRV1 .*', body)
+    held = {name: dict(bytes=int(size), glyphs=int(glyphs)) for name, size, glyphs in
+            re.findall(r'HELD (\w+) bytes=(\d+) glyphs=(\d+)', body)}
+    return rows, rss, re.findall(r'COLRV1 .*', body), held
 
 
 def fmt(ns):
@@ -73,15 +78,18 @@ def main():
     zig = max((ROOT / '.zig-cache/o').glob('*/bench-matched'), key=lambda p: p.stat().st_mtime)
     trials = {'cozmic': [], 'cosmic-text': []}
     rss = {'cozmic': [], 'cosmic-text': []}
+    held = {'cozmic': {}, 'cosmic-text': {}}  # deterministic, so the last trial's
     notes = []
     load_before = os.getloadavg()
     for trial in range(TRIALS):
         for engine in sorted(trials, reverse=trial % 2 == 1):
             if engine == 'cozmic':
-                rows, peak, _ = run(zig, ROOT)
+                rows, peak, _, held[engine] = run(zig, ROOT)
             else:
-                rows, peak, notes = run(RUST, REF)
-                rows |= run(RUST_WARM, REF)[0]
+                rows, peak, notes, cold = run(RUST, REF)
+                warm_rows, _, _, warm = run(RUST_WARM, REF)
+                rows |= warm_rows
+                held[engine] = cold | warm
             trials[engine].append(rows)
             rss[engine].append(peak)
     summary = []
@@ -95,16 +103,28 @@ def main():
         summary.append(dict(workload=name, glyphs=trials['cozmic'][0][name]['glyphs'],
                             cozmic_ns=z, cosmic_ns=c, ratio=round(z / c, 3),
                             spread={e: round(max(v) / min(v), 2) for e, v in times.items()}))
+    memory = []
+    for name, z in held['cozmic'].items():
+        c = held['cosmic-text'][name]
+        if z['glyphs'] != c['glyphs']:
+            raise SystemExit(f'held {name}: glyph count differs: {z} {c}')
+        memory.append(dict(held=name, glyphs=z['glyphs'], cozmic_bytes=z['bytes'],
+                           cosmic_bytes=c['bytes'], ratio=round(z['bytes'] / c['bytes'], 3)))
     out = ROOT / 'zig-out/bench-matched.json'
     out.parent.mkdir(exist_ok=True)
     out.write_text(json.dumps(dict(
-        summary=summary, peak_rss_kib=rss, trials=trials, notes=notes,
+        summary=summary, memory=memory, peak_rss_kib=rss, trials=trials, notes=notes,
         load_average=[load_before, os.getloadavg()]), indent=2) + '\n')
     print('| Workload | Count | cozmic | cosmic-text | cozmic / cosmic-text | Spread (max/min) |')
     print('|---|---:|---:|---:|---:|---:|')
     for r in summary:
         print(f"| {r['workload']} | {r['glyphs']:,} | {fmt(r['cozmic_ns'])} | {fmt(r['cosmic_ns'])} "
               f"| {r['ratio']:.2f}x | {r['spread']['cozmic']} / {r['spread']['cosmic-text']} |")
+    print('\n| Held in memory | Glyphs | cozmic | cosmic-text | cozmic / cosmic-text |')
+    print('|---|---:|---:|---:|---:|')
+    for r in memory:
+        print(f"| {r['held']} | {r['glyphs']:,} | {r['cozmic_bytes'] / 1024:,.0f} KiB "
+              f"| {r['cosmic_bytes'] / 1024:,.0f} KiB | {r['ratio']:.2f}x |")
     print('\npeak RSS KiB (max):', {e: max(v) for e, v in rss.items()})
     print('load average:', load_before, os.getloadavg())
     print(*notes, sep='\n')

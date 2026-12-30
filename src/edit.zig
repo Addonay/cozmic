@@ -1440,7 +1440,7 @@ fn renderLayoutRun(
     for (run.glyphs) |glyph| {
         const physical_glyph = glyph.physical(0.0, run.line_y, 1.0);
 
-        var glyph_color = glyph.color_opt orelse text_color;
+        var glyph_color = glyph.style.color_opt orelse text_color;
         if (!text_color.eql(selected_text_color)) {
             if (selection_bounds) |bounds| {
                 if (line_i >= bounds.start.line and line_i <= bounds.end.line and
