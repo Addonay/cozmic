@@ -43,6 +43,7 @@
 const std = @import("std");
 const attrs_mod = @import("attrs.zig");
 const layout = @import("layout.zig");
+const layout_mod = layout;
 const unicode = @import("unicode.zig");
 pub const GlyphRange = layout.GlyphRange;
 
@@ -58,6 +59,8 @@ pub const ShapeError = error{
     /// unreadable path, invalid font data). Shaping callers propagate it;
     /// non-fallible adapter queries degrade instead.
     FontUnavailable,
+    /// One paragraph is longer than 4 GiB, past what glyph offsets can hold.
+    LineTooLong,
 };
 
 // ---------------------------------------------------------------------------
@@ -306,6 +309,14 @@ pub const ShapeBuffer = struct {
     first_missing: std.ArrayList(usize) = .empty,
     fb_missing: std.ArrayList(usize) = .empty,
     fb_glyphs: std.ArrayList(ShapeGlyph) = .empty,
+    /// The word being shaped, and the line packed so far (`ShapeLine.build`).
+    word_glyphs: std.ArrayList(ShapeGlyph) = .empty,
+    line_glyphs: std.ArrayList(LineGlyph) = .empty,
+    line_styles: std.ArrayList(ShapeStyle) = .empty,
+
+    /// Line scratch above this many bytes is freed after use, so one huge
+    /// paragraph does not pin its own size for the life of the font system.
+    const retained_line_bytes = 64 * 1024;
 
     pub fn init() ShapeBuffer {
         return .{};
@@ -324,7 +335,6 @@ pub const ShapeBuffer = struct {
         self.scripts.deinit(a);
         for (self.span_pool.items) |*s| s.deinitChildren(a);
         self.span_pool.deinit(a);
-        for (self.word_pool.items) |*w| w.deinitChildren(a);
         self.word_pool.deinit(a);
         for (self.visual_lines.items) |*vl| vl.deinit(a);
         self.visual_lines.deinit(a);
@@ -337,6 +347,9 @@ pub const ShapeBuffer = struct {
         self.first_missing.deinit(a);
         self.fb_missing.deinit(a);
         self.fb_glyphs.deinit(a);
+        self.word_glyphs.deinit(a);
+        self.line_glyphs.deinit(a);
+        self.line_styles.deinit(a);
     }
 
     pub fn takeVisualLine(self: *ShapeBuffer) VisualLine {
@@ -1244,27 +1257,6 @@ pub fn shapeSkipGlyphs(
     return glyphs.toOwnedSlice(alloc);
 }
 
-/// Entry-count budget for the advanced-path run cache.
-///
-/// Entries hold owned run text, cloned attrs and a glyph vector, so the cap has
-/// to comfortably fit a real document's unique word-runs (hello/moby carry
-/// 2-8k of them) while still bounding memory. Enforced by
-/// `ShapeRunCache.enforceBudget`, which evicts by recency of use. The previous
-/// `trim(run_cache_max / 2)` call could not enforce this: `trim` treats its
-/// argument as an age window, so during a first burst every entry had age zero
-/// and all of them survived.
-const run_cache_max: usize = 16384;
-
-/// Byte budget for the advanced-path run cache, enforced alongside
-/// `run_cache_max`.
-///
-/// The count bound alone does not bound memory: one entry's cost scales with
-/// its run length and glyph count, so a document of long unique runs reaches an
-/// arbitrarily large working set while staying under 16,384 entries. This
-/// budget covers retained key text, cloned attrs and glyph vectors. It is a
-/// ceiling on live bytes, not a preallocation.
-const run_cache_max_bytes: usize = 64 * 1024 * 1024;
-
 /// Advanced-path shaped-run cache (upstream `shape_run_cached`, behind the
 /// default-off `shape-run-cache` feature; always available here, opt-in per
 /// adapter via `VTable.run_cache`). Identical `(run text, default attrs,
@@ -1352,8 +1344,8 @@ pub fn shapeRunCached(
         // capacity dance here: the caller's list is already reserved
         // (buildWord sizes per word) and plain append keeps growth doubling
         // instead of forcing an exact-size realloc per cached run.
-        for (glyphs) |g| {
-            var abs = g;
+        for (glyphs) |*g| {
+            var abs = cache.unpack(g);
             abs.start += start_run;
             abs.end += start_run;
             try out.append(alloc, abs);
@@ -1455,7 +1447,8 @@ pub fn overrideFakeItalic(flags: CacheKeyFlags, font_italic_or_oblique: bool, st
 // ShapeGlyph (shape.rs:652-708); layout types are canonical in layout.zig.
 // ---------------------------------------------------------------------------
 
-/// A shaped glyph (shape.rs:652-671).
+/// A shaped glyph (shape.rs:652-671): the working form shaping produces and
+/// edits. Lines and the run cache store the smaller `LineGlyph`.
 pub const ShapeGlyph = struct {
     start: usize,
     end: usize,
@@ -1474,44 +1467,125 @@ pub const ShapeGlyph = struct {
     flags: CacheKeyFlags = .{},
     metrics_opt: ?Metrics = null,
 
-    /// Width in pixels, using the metrics override when present
-    /// (shape.rs:703-707).
-    pub fn width(self: ShapeGlyph, font_size: f32) f32 {
-        const size = if (self.metrics_opt) |m| m.font_size else font_size;
+    /// The part shared with neighbouring glyphs.
+    pub fn style(self: *const ShapeGlyph) ShapeStyle {
+        return .{
+            .ascent = self.ascent,
+            .descent = self.descent,
+            .mono_width = self.mono_width,
+            .font_id = self.font_id,
+            .font_weight = self.font_weight,
+            .color_opt = self.color_opt,
+            .metadata = self.metadata,
+            .flags = self.flags,
+            .metrics_opt = self.metrics_opt,
+        };
+    }
+
+    /// The part of its own, with `style` naming the shared part.
+    pub fn pack(self: *const ShapeGlyph, style_index: u32) LineGlyph {
+        return .{
+            .start = @intCast(self.start),
+            .end = @intCast(self.end),
+            .x_advance = self.x_advance,
+            .y_advance = self.y_advance,
+            .x_offset = self.x_offset,
+            .y_offset = self.y_offset,
+            .style = style_index,
+            .glyph_id = self.glyph_id,
+        };
+    }
+};
+
+/// What a run of shaped glyphs has in common (see `ShapeGlyph`).
+pub const ShapeStyle = struct {
+    ascent: f32,
+    descent: f32,
+    mono_width: ?f32 = null,
+    font_id: FontId,
+    font_weight: Weight,
+    color_opt: ?Color = null,
+    metadata: usize = 0,
+    flags: CacheKeyFlags = .{},
+    metrics_opt: ?Metrics = null,
+
+    fn fontSize(self: *const ShapeStyle, default: f32) f32 {
+        return if (self.metrics_opt) |m| m.font_size else default;
+    }
+
+    pub fn eql(a: *const ShapeStyle, b: *const ShapeStyle) bool {
+        return std.meta.eql(a.*, b.*);
+    }
+
+    /// Index of `value` in `styles`, appended when it is not among the most
+    /// recent ones. Only those are searched, so a line with many styles may
+    /// store one twice but never costs quadratic time.
+    pub fn intern(
+        alloc: std.mem.Allocator,
+        styles: *std.ArrayList(ShapeStyle),
+        value: *const ShapeStyle,
+    ) std.mem.Allocator.Error!u32 {
+        const window = 16;
+        var i = styles.items.len;
+        const stop = i -| window;
+        while (i > stop) {
+            i -= 1;
+            if (styles.items[i].eql(value)) return @intCast(i);
+        }
+        try styles.append(alloc, value.*);
+        return @intCast(styles.items.len - 1);
+    }
+};
+
+/// A shaped glyph as stored: a `ShapeGlyph` with its shared fields replaced by
+/// an index into the styles stored beside it (`ShapeLine.styles`).
+pub const LineGlyph = struct {
+    start: u32,
+    end: u32,
+    x_advance: f32,
+    y_advance: f32,
+    x_offset: f32,
+    y_offset: f32,
+    style: u32,
+    glyph_id: u16,
+
+    /// Width in pixels (shape.rs:703-707).
+    pub fn width(self: *const LineGlyph, sizer: Sizer) f32 {
+        const size = if (sizer.overrides.len > 0)
+            sizer.overrides[self.style].fontSize(sizer.font_size)
+        else
+            sizer.font_size;
         return size * self.x_advance;
     }
 
-    /// Lower into a `LayoutGlyph` (shape.rs:674-701).
-    pub fn layout(
-        self: ShapeGlyph,
-        font_size: f32,
-        line_height_opt: ?f32,
-        x: f32,
-        y: f32,
-        w: f32,
-        level: Level,
-    ) LayoutGlyph {
+    /// The working form, given this glyph's style.
+    pub fn unpack(self: *const LineGlyph, style: *const ShapeStyle) ShapeGlyph {
         return .{
             .start = self.start,
             .end = self.end,
-            .font_size = font_size,
-            .font_weight = self.font_weight,
-            .line_height_opt = line_height_opt,
-            .font_id = self.font_id,
-            .glyph_id = self.glyph_id,
-            .x = x,
-            .y = y,
-            .w = w,
-            .level = level,
+            .x_advance = self.x_advance,
+            .y_advance = self.y_advance,
             .x_offset = self.x_offset,
             .y_offset = self.y_offset,
-            .color_opt = self.color_opt,
-            .metadata = self.metadata,
-            .cache_key_flags = self.flags,
-            .ascender = font_size * self.ascent,
-            .descender = font_size * self.descent,
+            .ascent = style.ascent,
+            .descent = style.descent,
+            .mono_width = style.mono_width,
+            .font_id = style.font_id,
+            .font_weight = style.font_weight,
+            .glyph_id = self.glyph_id,
+            .color_opt = style.color_opt,
+            .metadata = style.metadata,
+            .flags = style.flags,
+            .metrics_opt = style.metrics_opt,
         };
     }
+};
+
+/// Font size for measuring stored glyphs. `overrides` is the line's style list
+/// when any of its styles sets its own size, and empty otherwise.
+pub const Sizer = struct {
+    font_size: f32,
+    overrides: []const ShapeStyle = &.{},
 };
 
 // LayoutGlyph, LayoutLine, DecorationSpan, Wrap, Align, Ellipsize,
@@ -1566,40 +1640,30 @@ pub fn decorationMetrics(
 /// Span index marking the ellipsis range in `VlRange` (shape.rs:734).
 pub const ELLIPSIS_SPAN: usize = std.math.maxInt(usize);
 
-/// Shape the ellipsis (`U+2026`, falling back to `...` when unshapable),
-/// verbatim from shape.rs:736-773.
+/// Shape the ellipsis (`U+2026`, falling back to `...` when unshapable) onto
+/// the end of `out`, verbatim from shape.rs:736-773.
 pub fn shapeEllipsis(
     alloc: std.mem.Allocator,
     adapter: ShapeAdapter,
     buf: *ShapeBuffer,
+    out: *std.ArrayList(ShapeGlyph),
     default_attrs: *const attrs_mod.AttrsOwned,
     shaping: Shaping,
     span_rtl: bool,
-) ShapeError![]ShapeGlyph {
+) ShapeError!void {
     const level: Level = if (span_rtl) LEVEL_RTL else LEVEL_LTR;
     // `AttrsList::new(attrs)` (shape.rs:742): fresh defaults, no spans.
     const owned = try default_attrs.clone_with(alloc);
     var single = attrs_mod.AttrsList.init_owned(alloc, owned);
     defer single.deinit();
-    var word = try buildWord(alloc, adapter, buf, "\u{2026}", &single, 0, 3, level, false, shaping);
-    defer word.deinitChildren(alloc);
-    var all_missing = true;
-    for (word.glyphs) |g| {
-        if (g.glyph_id != 0) {
-            all_missing = false;
-            break;
-        }
+    const before = out.items.len;
+    try shapeWord(alloc, adapter, buf, out, "\u{2026}", &single, 0, 3, level, shaping);
+    for (out.items[before..]) |g| {
+        if (g.glyph_id != 0) return;
     }
-    if (word.glyphs.len == 0 or all_missing) {
-        // Fall back to three ASCII periods (shape.rs:760-771).
-        var dots = try buildWord(alloc, adapter, buf, "...", &single, 0, 3, level, false, shaping);
-        const out_dots = dots.glyphs;
-        dots.glyphs = &.{};
-        return out_dots;
-    }
-    const out_word = word.glyphs;
-    word.glyphs = &.{};
-    return out_word;
+    // Fall back to three ASCII periods (shape.rs:760-771).
+    out.shrinkRetainingCapacity(before);
+    try shapeWord(alloc, adapter, buf, out, "...", &single, 0, 3, level, shaping);
 }
 
 // ---------------------------------------------------------------------------
@@ -1609,17 +1673,13 @@ pub fn shapeEllipsis(
 /// A shaped word for word wrapping (shape.rs:775-780).
 pub const ShapeWord = struct {
     blank: bool = true,
-    glyphs: []ShapeGlyph = &.{},
+    /// This word's part of `ShapeLine.glyphs`.
+    glyphs: []LineGlyph = &.{},
 
-    pub fn deinitChildren(self: *ShapeWord, alloc: std.mem.Allocator) void {
-        if (self.glyphs.len > 0) alloc.free(self.glyphs);
-        self.glyphs = &.{};
-    }
-
-    /// Width in pixels via `ShapeGlyph::width` (shape.rs:904-911).
-    pub fn width(self: *const ShapeWord, font_size: f32) f32 {
+    /// Width in pixels via `LineGlyph.width` (shape.rs:904-911).
+    pub fn width(self: *const ShapeWord, sizer: Sizer) f32 {
         var w: f32 = 0;
-        for (self.glyphs) |g| w += g.width(font_size);
+        for (self.glyphs) |*g| w += g.width(sizer);
         return w;
     }
 };
@@ -1651,29 +1711,24 @@ pub fn isSimpleAsciiWord(line: []const u8, word_range_start: usize, word_range_e
     return true;
 }
 
-/// Shape a word into glyphs (shape.rs:821-902): fast path issues one run;
+/// Shape a word onto the end of `out` (shape.rs:821-902): fast path issues one run;
 /// the slow path walks graphemes and splits on incompatible attrs.
-pub fn buildWord(
+pub fn shapeWord(
     alloc: std.mem.Allocator,
     adapter: ShapeAdapter,
     buf: *ShapeBuffer,
+    out: *std.ArrayList(ShapeGlyph),
     line: []const u8,
     attrs: *const AttrsList,
     word_start: usize,
     word_end: usize,
     level: Level,
-    blank: bool,
     shaping: Shaping,
-) ShapeError!ShapeWord {
+) ShapeError!void {
     const span_rtl = levelIsRtl(level);
-    var glyphs: std.ArrayList(ShapeGlyph) = .empty;
-    errdefer glyphs.deinit(alloc);
-    // Worst case is one glyph per source byte; reserving up front removes the
-    // ArrayList growth doubling (and its copies) from the per-word hot path.
-    try glyphs.ensureTotalCapacity(alloc, word_end - word_start);
 
     if (attrs.spans.items.len == 0 or isSimpleAsciiWord(line, word_start, word_end, attrs)) {
-        try shaping.run(alloc, adapter, buf, &glyphs, line, attrs, word_start, word_end, span_rtl);
+        try shaping.run(alloc, adapter, buf, out, line, attrs, word_start, word_end, span_rtl);
     } else {
         // Complex text path (shape.rs:865-898).
         var start_run = word_start;
@@ -1682,16 +1737,15 @@ pub fn buildWord(
         while (cursor.next()) |abs_egc| {
             const egc_attrs = attrs.get_span(abs_egc);
             if (!attrsCompatible(cur, egc_attrs)) {
-                try shaping.run(alloc, adapter, buf, &glyphs, line, attrs, start_run, abs_egc, span_rtl);
+                try shaping.run(alloc, adapter, buf, out, line, attrs, start_run, abs_egc, span_rtl);
                 start_run = abs_egc;
                 cur = egc_attrs;
             }
         }
         if (start_run < word_end) {
-            try shaping.run(alloc, adapter, buf, &glyphs, line, attrs, start_run, word_end, span_rtl);
+            try shaping.run(alloc, adapter, buf, out, line, attrs, start_run, word_end, span_rtl);
         }
     }
-    return .{ .blank = blank, .glyphs = try glyphs.toOwnedSlice(alloc) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1713,7 +1767,6 @@ pub const ShapeSpan = struct {
     byte_range: GlyphRange = .{ .start = 0, .end = 0 },
 
     pub fn deinitChildren(self: *ShapeSpan, alloc: std.mem.Allocator) void {
-        for (self.words) |*w| w.deinitChildren(alloc);
         if (self.words.len > 0) alloc.free(self.words);
         self.words = &.{};
     }
@@ -1724,6 +1777,7 @@ pub const ShapeSpan = struct {
         self: *const ShapeSpan,
         alloc: std.mem.Allocator,
         adapter: ShapeAdapter,
+        styles: []const ShapeStyle,
         attrs: *const AttrsList,
         out: *std.ArrayList(DecoRange),
     ) ShapeError!GlyphRange {
@@ -1749,7 +1803,7 @@ pub const ShapeSpan = struct {
         var primary: ?ShapingFontMetrics = null;
         for (self.words) |*w| {
             if (w.glyphs.len > 0) {
-                primary = adapter.fontMetrics(w.glyphs[0].font_id);
+                primary = adapter.fontMetrics(styles[w.glyphs[0].style].font_id);
                 break;
             }
         }
@@ -1920,15 +1974,35 @@ fn decodeOneRevLen(text: []const u8, end: usize) Decoded {
 /// lines; words reverse when the span direction mismatches the line.
 pub fn applySpanReversals(words: []ShapeWord, line_rtl: bool, span_rtl: bool) void {
     if (line_rtl) {
-        for (words) |*w| std.mem.reverse(ShapeGlyph, w.glyphs);
+        for (words) |*w| std.mem.reverse(LineGlyph, w.glyphs);
     }
     if (line_rtl != span_rtl) {
         std.mem.reverse(ShapeWord, words);
     }
 }
 
-/// Build a span's words + decoration spans (shape.rs:963-1212).
-pub fn buildSpan(
+/// Append `out`'s glyphs to the line being built and empty it.
+fn packWord(sa: std.mem.Allocator, buf: *ShapeBuffer) ShapeError!usize {
+    const word = buf.word_glyphs.items;
+    try buf.line_glyphs.ensureUnusedCapacity(sa, word.len);
+    var style: ShapeStyle = undefined;
+    var index: u32 = 0;
+    for (word, 0..) |*g, i| {
+        const next = g.style();
+        if (i == 0 or !style.eql(&next)) {
+            index = try ShapeStyle.intern(sa, &buf.line_styles, &next);
+            style = next;
+        }
+        buf.line_glyphs.appendAssumeCapacity(g.pack(index));
+    }
+    buf.word_glyphs.clearRetainingCapacity();
+    return word.len;
+}
+
+/// Build a span's words (shape.rs:963-1212), packing their glyphs onto
+/// `buf.line_glyphs`. Only the length of each word's `glyphs` is set:
+/// `ShapeLine.build` points them at the finished line.
+fn buildSpan(
     alloc: std.mem.Allocator,
     adapter: ShapeAdapter,
     buf: *ShapeBuffer,
@@ -1936,7 +2010,6 @@ pub fn buildSpan(
     attrs: *const AttrsList,
     span_start: usize,
     span_end: usize,
-    line_rtl: bool,
     level: Level,
     shaping: Shaping,
 ) ShapeError!ShapeSpan {
@@ -1945,22 +2018,18 @@ pub fn buildSpan(
     const splits = try splitSpanWords(alloc, adapter, font, span, span_start, attrs);
     defer alloc.free(splits);
 
-    var words: std.ArrayList(ShapeWord) = .empty;
-    errdefer {
-        for (words.items) |*w| w.deinitChildren(alloc);
-        words.deinit(alloc);
+    const sa = buf.scratchAlloc(alloc);
+    const words = try alloc.alloc(ShapeWord, splits.len);
+    errdefer alloc.free(words);
+    for (splits, words) |sp, *word| {
+        try shapeWord(sa, adapter, buf, &buf.word_glyphs, line, attrs, sp.start, sp.end, level, shaping);
+        word.* = .{ .blank = sp.blank, .glyphs = undefined };
+        word.glyphs.len = try packWord(sa, buf);
     }
-    try words.ensureTotalCapacity(alloc, splits.len);
-    for (splits) |sp| {
-        const w = try buildWord(alloc, adapter, buf, line, attrs, sp.start, sp.end, level, sp.blank, shaping);
-        words.appendAssumeCapacity(w);
-    }
-    const owned_words = try words.toOwnedSlice(alloc);
-    applySpanReversals(owned_words, line_rtl, levelIsRtl(level));
 
     return .{
         .level = level,
-        .words = owned_words,
+        .words = words,
         .byte_range = .{ .start = span_start, .end = span_end },
     };
 }
@@ -2094,6 +2163,19 @@ pub const ShapeLine = struct {
     spans: []ShapeSpan = &.{},
     metrics_opt: ?Metrics = null,
     ellipsis_span: ?ShapeSpan = null,
+    /// Every glyph of the line, the ellipsis last. `ShapeWord.glyphs` are
+    /// slices of this.
+    glyphs: []LineGlyph = &.{},
+    /// What `LineGlyph.style` indexes.
+    styles: []ShapeStyle = &.{},
+
+    /// For measuring this line's glyphs at `font_size`.
+    pub fn sizer(self: *const ShapeLine, font_size: f32) Sizer {
+        for (self.styles) |*s| {
+            if (s.metrics_opt != null) return .{ .font_size = font_size, .overrides = self.styles };
+        }
+        return .{ .font_size = font_size };
+    }
 
     pub fn deinit(self: *ShapeLine, alloc: std.mem.Allocator) void {
         for (self.spans) |*s| s.deinitChildren(alloc);
@@ -2103,6 +2185,10 @@ pub const ShapeLine = struct {
             e.deinitChildren(alloc);
             self.ellipsis_span = null;
         }
+        alloc.free(self.glyphs);
+        self.glyphs = &.{};
+        alloc.free(self.styles);
+        self.styles = &.{};
     }
 
     /// Shape a line into spans (shape.rs:1348-1477): base direction, L1 level
@@ -2118,15 +2204,15 @@ pub const ShapeLine = struct {
         tab_width: u16,
         direction: Direction,
     ) ShapeError!void {
-        // Clear stale ellipsis so reused lines reshape with current attrs
-        // (shape.rs:1357-1360).
-        if (self.ellipsis_span) |*e| {
-            e.deinitChildren(alloc);
-            self.ellipsis_span = null;
-        }
-        for (self.spans) |*s| s.deinitChildren(alloc);
-        if (self.spans.len > 0) alloc.free(self.spans);
-        self.spans = &.{};
+        self.deinit(alloc);
+        if (line.len > std.math.maxInt(u32)) return error.LineTooLong;
+        const sa = buf.scratchAlloc(alloc);
+        buf.word_glyphs.clearRetainingCapacity();
+        buf.line_glyphs.clearRetainingCapacity();
+        buf.line_styles.clearRetainingCapacity();
+        defer if (buf.line_glyphs.capacity * @sizeOf(LineGlyph) > ShapeBuffer.retained_line_bytes) {
+            buf.line_glyphs.clearAndFree(sa);
+        };
 
         const pure_ascii = blk: {
             for (line) |b| {
@@ -2144,22 +2230,61 @@ pub const ShapeLine = struct {
         if (line.len > 0) {
             if (pure_ascii and !rtl) {
                 // Pure-ASCII LTR fast path: single level-0 span, zero BiDi heap allocations.
-                const span = try buildSpan(alloc, adapter, buf, line, attrs, 0, line.len, false, LEVEL_LTR, shaping);
-                try spans.append(alloc, span);
+                const span = try buildSpan(alloc, adapter, buf, line, attrs, 0, line.len, LEVEL_LTR, shaping);
+                errdefer alloc.free(span.words);
+                try spans.ensureTotalCapacityPrecise(alloc, 1);
+                spans.appendAssumeCapacity(span);
             } else {
                 var ld = try computeLevels(alloc, line, rtl);
                 defer ld.deinit(alloc);
                 adjustLevelsL1(ld.levels, ld.classes, line, if (rtl) LEVEL_RTL else LEVEL_LTR);
                 const runs = try levelRuns(alloc, ld.levels, 0, line.len);
                 defer alloc.free(runs);
-                try spans.ensureTotalCapacity(alloc, runs.len);
+                try spans.ensureTotalCapacityPrecise(alloc, runs.len);
                 for (runs) |r| {
-                    const span = try buildSpan(alloc, adapter, buf, line, attrs, r.start, r.end, rtl, r.level, shaping);
+                    const span = try buildSpan(alloc, adapter, buf, line, attrs, r.start, r.end, r.level, shaping);
                     spans.appendAssumeCapacity(span);
                 }
             }
         }
+
+        // Ellipsis pre-shaping (shape.rs:1445-1473). Uses the first span's
+        // attrs when spans exist even if ellipsizing at the end.
+        const ea: *const attrs_mod.AttrsOwned = if (attrs.spans.items.len == 0) &attrs.default_attrs else attrs.get_span(0);
+        try shapeEllipsis(sa, adapter, buf, &buf.word_glyphs, ea, shaping, rtl);
+        const ellipsis_len = try packWord(sa, buf);
+        const ewords = try alloc.alloc(ShapeWord, 1);
+        errdefer alloc.free(ewords);
+
+        // Exact copies: the allocator would keep the slack of a shrunk list.
+        const glyphs = try alloc.dupe(LineGlyph, buf.line_glyphs.items);
+        errdefer alloc.free(glyphs);
+        const styles = try alloc.dupe(ShapeStyle, buf.line_styles.items);
+        errdefer alloc.free(styles);
         self.spans = try spans.toOwnedSlice(alloc);
+        self.glyphs = glyphs;
+        self.styles = styles;
+
+        var used: usize = 0;
+        for (self.spans) |*span| {
+            for (span.words) |*word| {
+                const len = word.glyphs.len;
+                word.glyphs = glyphs[used..][0..len];
+                used += len;
+            }
+            applySpanReversals(span.words, rtl, levelIsRtl(span.level));
+        }
+        const ellipsis = glyphs[used..];
+        std.debug.assert(ellipsis.len == ellipsis_len);
+        if (rtl) std.mem.reverse(LineGlyph, ellipsis);
+        ewords[0] = .{ .blank = false, .glyphs = ellipsis };
+        // Placeholder level; the real level is set on the VlRange at layout
+        // time (shape.rs:1461-1467).
+        self.ellipsis_span = .{
+            .level = if (rtl) LEVEL_RTL else LEVEL_LTR,
+            .words = ewords,
+            .byte_range = .{ .start = 0, .end = 0 },
+        };
 
         // Tabs: floor to the next tab stop (shape.rs:1425-1439).
         var x: f32 = 0;
@@ -2183,21 +2308,6 @@ pub const ShapeLine = struct {
 
         self.rtl = rtl;
         self.metrics_opt = if (attrs.default_attrs.metrics_opt) |m| m.to_metrics() else null;
-
-        // Ellipsis pre-shaping (shape.rs:1445-1473). Uses the first span's
-        // attrs when spans exist even if ellipsizing at the end.
-        const ea: *const attrs_mod.AttrsOwned = if (attrs.spans.items.len == 0) &attrs.default_attrs else attrs.get_span(0);
-        const glyphs = try shapeEllipsis(alloc, adapter, buf, ea, shaping, rtl);
-        if (rtl) std.mem.reverse(ShapeGlyph, glyphs);
-        const ewords = try alloc.alloc(ShapeWord, 1);
-        ewords[0] = .{ .blank = false, .glyphs = glyphs };
-        // Placeholder level; the real level is set on the VlRange at layout
-        // time (shape.rs:1461-1467).
-        self.ellipsis_span = .{
-            .level = if (rtl) LEVEL_RTL else LEVEL_LTR,
-            .words = ewords,
-            .byte_range = .{ .start = 0, .end = 0 },
-        };
     }
 
     /// Resolve layout-time decorations for every span into `buf`'s reusable
@@ -2214,7 +2324,7 @@ pub const ShapeLine = struct {
         buf.span_decoration_offsets.clearRetainingCapacity();
         try buf.span_decoration_offsets.ensureTotalCapacity(sa, self.spans.len);
         for (self.spans) |*span| {
-            const range = try span.decorationsInto(sa, adapter, attrs, &buf.span_decoration_data);
+            const range = try span.decorationsInto(sa, adapter, self.styles, attrs, &buf.span_decoration_data);
             buf.span_decoration_offsets.appendAssumeCapacity(range);
         }
     }
@@ -2233,7 +2343,8 @@ pub const ShapeLine = struct {
     pub fn ellipsisW(self: *const ShapeLine, font_size: f32) f32 {
         if (self.ellipsis_span) |*e| {
             var w: f32 = 0;
-            for (e.words) |*word| w += word.width(font_size);
+            const sizer_ = self.sizer(font_size);
+            for (e.words) |*word| w += word.width(sizer_);
             return w;
         }
         return 0;
@@ -2406,7 +2517,7 @@ pub const ShapeLine = struct {
 
     fn fitGlyphs(
         word: *const ShapeWord,
-        font_size: f32,
+        sizer_: Sizer,
         start: SpanWordGlyphPos,
         span_index: usize,
         word_idx: usize,
@@ -2422,7 +2533,7 @@ pub const ShapeLine = struct {
             var glyph_end = se[0];
             var gi = se[0];
             while (gi < se[1]) : (gi += 1) {
-                const g_w = word.glyphs[gi].width(font_size);
+                const g_w = word.glyphs[gi].width(sizer_);
                 if (used + w + g_w > available) break;
                 w += g_w;
                 glyph_end = gi + 1;
@@ -2433,7 +2544,7 @@ pub const ShapeLine = struct {
             var gi = se[1];
             while (gi > se[0]) {
                 gi -= 1;
-                const g_w = word.glyphs[gi].width(font_size);
+                const g_w = word.glyphs[gi].width(sizer_);
                 if (used + w + g_w > available) break;
                 w += g_w;
                 glyph_end = gi;
@@ -2466,7 +2577,7 @@ pub const ShapeLine = struct {
 
     fn remainingContentExceeds(
         spans: []const ShapeSpan,
-        font_size: f32,
+        sizer_: Sizer,
         span_index: usize,
         word_idx: usize,
         word_count: usize,
@@ -2485,7 +2596,7 @@ pub const ShapeLine = struct {
         };
         var wi = lo;
         while (wi < hi and wi < spans[span_index].words.len) : (wi += 1) {
-            acc += spans[span_index].words[wi].width(font_size);
+            acc += spans[span_index].words[wi].width(sizer_);
             if (acc > threshold) return true;
         }
         const slo: usize, const shi: usize = switch (direction) {
@@ -2495,7 +2606,7 @@ pub const ShapeLine = struct {
         var si = slo;
         while (si < shi and si < spans.len) : (si += 1) {
             for (spans[si].words) |*w| {
-                acc += w.width(font_size);
+                acc += w.width(sizer_);
                 if (acc > threshold) return true;
             }
         }
@@ -2542,6 +2653,7 @@ pub const ShapeLine = struct {
             (width_opt != null and std.math.isFinite(width_opt.?));
         const max_width = width_opt orelse std.math.inf(f32);
         const span_count = spans.len;
+        const sizer_ = self.sizer(font_size);
         var total_w: f32 = 0;
         const start = start_opt orelse SpanWordGlyphPos.ZERO;
 
@@ -2578,18 +2690,18 @@ pub const ShapeLine = struct {
                 if (span_index == start.span and word_idx == start.word) {
                     const se = getGlyphStartEnd(word.glyphs.len, start, span_index, word_idx, congruent);
                     var gi = se[0];
-                    while (gi < se[1]) : (gi += 1) word_width += word.glyphs[gi].width(font_size);
+                    while (gi < se[1]) : (gi += 1) word_width += word.glyphs[gi].width(sizer_);
                 } else {
-                    word_width = word.width(font_size);
+                    word_width = word.width(sizer_);
                 }
 
                 const overflowing = check_ellipsizing and
                     ((total_w + word_range_width + word_width > max_width) or
-                        (remainingContentExceeds(spans, font_size, span_index, word_idx, word_count, starting_word_index, direction, congruent, start.span, span_count, ellipsis_w) and
+                        (remainingContentExceeds(spans, sizer_, span_index, word_idx, word_count, starting_word_index, direction, congruent, start.span, span_count, ellipsis_w) and
                             total_w + word_range_width + word_width + ellipsis_w > max_width));
                 if (overflowing) {
                     const available = @max(max_width - ellipsis_w, 0.0);
-                    const fit = fitGlyphs(word, font_size, start, span_index, word_idx, congruent, total_w + word_range_width, available, word_forward);
+                    const fit = fitGlyphs(word, sizer_, start, span_index, word_idx, congruent, total_w + word_range_width, available, word_forward);
                     if (word_forward) {
                         if (span_index == start.span and !congruent) {
                             try self.addToVisualLine(alloc, vl, span_index, .{ .word = 0, .glyph = 0 }, .{ .word = word_idx, .glyph = fit.end }, word_range_width + fit.w, blanks);
@@ -2825,6 +2937,8 @@ pub const ShapeLine = struct {
             deco_pool.deinit(alloc);
         }
         for (out.items) |*l| {
+            if (l.styles) |styles| styles.release(alloc);
+            l.styles = null;
             var g = l.glyphs;
             g.clearRetainingCapacity();
             glyph_pool.append(alloc, g) catch g.deinit(alloc);
@@ -2867,6 +2981,7 @@ pub const ShapeLine = struct {
                 },
                 .none => null,
             };
+            const sizer_ = self.sizer(font_size);
             const line_h = if (self.metrics_opt) |m| m.line_height else font_size;
             var ctx = EllipsizeCtx{
                 .line = self,
@@ -2895,7 +3010,7 @@ pub const ShapeLine = struct {
                             ri -= 1;
                             const i = ri;
                             const word = &span.words[i];
-                            const word_width = word.width(font_size);
+                            const word_width = word.width(sizer_);
                             const limit = width_opt orelse std.math.inf(f32);
                             if (current.w + (word_range_width + word_width) <= limit or
                                 (word.blank and current.w + word_range_width <= limit))
@@ -2921,7 +3036,7 @@ pub const ShapeLine = struct {
                                 var gi = word.glyphs.len;
                                 while (gi > 0) {
                                     gi -= 1;
-                                    const gw = word.glyphs[gi].width(font_size);
+                                    const gw = word.glyphs[gi].width(sizer_);
                                     if (current.w + (word_range_width + gw) <= limit) {
                                         word_range_width += gw;
                                     } else {
@@ -2967,7 +3082,7 @@ pub const ShapeLine = struct {
                         // Congruent walk (shape.rs:2599-2776).
                         var fitting_start = WordGlyphPos{ .word = 0, .glyph = 0 };
                         for (span.words, 0..) |*word, i| {
-                            const word_width = word.width(font_size);
+                            const word_width = word.width(sizer_);
                             const limit = width_opt orelse std.math.inf(f32);
                             if (current.w + (word_range_width + word_width) <= limit or
                                 (word.blank and current.w + word_range_width <= limit))
@@ -2991,7 +3106,7 @@ pub const ShapeLine = struct {
                                     if (try ctx.tryLastLine(&current, .{ .span = span_index, .word = fitting_start.word, .glyph = fitting_start.glyph }, &total_n, &total_h)) break :outer;
                                 }
                                 for (word.glyphs, 0..) |*glyph, gi| {
-                                    const gw = glyph.width(font_size);
+                                    const gw = glyph.width(sizer_);
                                     if (current.w + (word_range_width + gw) <= limit) {
                                         word_range_width += gw;
                                     } else {
@@ -3058,6 +3173,13 @@ pub const ShapeLine = struct {
         }
         const start_x: f32 = if (self.rtl) line_width else 0;
         const n_vl = visual_lines.items.len;
+        // One layout style per shape style, shared by all the lines below.
+        const styles: ?*layout_mod.GlyphStyles = if (self.styles.len > 0)
+            try self.layoutStyles(alloc, font_size, match_mono_width)
+        else
+            null;
+        defer if (styles) |st| st.release(alloc);
+        try out.ensureTotalCapacityPrecise(alloc, n_vl);
         for (visual_lines.items, 0..) |*vl, index| {
             if (vl.ranges.items.len == 0) continue;
             // Fast path: single range or all level-0 ranges need no L2 reorder
@@ -3084,6 +3206,7 @@ pub const ShapeLine = struct {
                     .alignment = alignment,
                     .match_mono_width = match_mono_width,
                     .hinting = hinting,
+                    .styles = styles,
                     .span_deco_data = buf.span_decoration_data.items,
                     .span_deco_offsets = buf.span_decoration_offsets.items,
                 });
@@ -3106,6 +3229,58 @@ pub const ShapeLine = struct {
         }
     }
 
+    /// `ShapeStyle`s at a layout's font size, index for index
+    /// (shape.rs:674-701, 2920-2945).
+    fn layoutStyles(
+        self: *const ShapeLine,
+        alloc: std.mem.Allocator,
+        font_size: f32,
+        match_mono_width: ?f32,
+    ) ShapeError!*layout_mod.GlyphStyles {
+        const styles = try layout_mod.GlyphStyles.create(alloc, self.styles.len);
+        for (self.styles, styles.items()) |*from, *to| {
+            const size = from.fontSize(font_size);
+            var glyph_size = size;
+            if (match_mono_width) |match_w| {
+                const match_em = match_w / size;
+                if (from.mono_width) |gw| {
+                    if (gw != match_em) {
+                        const factor = gw / match_em;
+                        glyph_size = @max(@round(factor), 1.0) / factor * size;
+                    }
+                }
+            }
+            to.* = .{
+                .font_size = glyph_size,
+                .line_height_opt = if (from.metrics_opt) |m| m.line_height else null,
+                .font_id = from.font_id,
+                .font_weight = from.font_weight,
+                .color_opt = from.color_opt,
+                .metadata = from.metadata,
+                .cache_key_flags = from.flags,
+                .ascender = glyph_size * from.ascent,
+                .descender = glyph_size * from.descent,
+            };
+        }
+        return styles;
+    }
+
+    /// Glyphs a visual line will emit.
+    fn countGlyphs(self: *const ShapeLine, vl: *const VisualLine) ShapeError!usize {
+        var count: usize = 0;
+        for (vl.ranges.items) |*r| {
+            const words = try self.getSpanWords(r.span);
+            const stop = @min(r.end.word + @as(usize, if (r.end.glyph != 0) 1 else 0), words.len);
+            for (r.start.word..@max(stop, r.start.word)) |i| {
+                const len = words[i].glyphs.len;
+                const lo = if (i == r.start.word) @min(r.start.glyph, len) else 0;
+                const hi = if (i == r.end.word) @min(r.end.glyph, len) else len;
+                count += hi -| lo;
+            }
+        }
+        return count;
+    }
+
     /// Emit one `LayoutLine` from a visual line (shape.rs:2801-3063): L2
     /// reorder walk, align correction, justification expansion, mono/hint
     /// rounding, ellipsis fixups, decoration spans. Pops a glyph vec from the
@@ -3120,6 +3295,10 @@ pub const ShapeLine = struct {
         var glyphs: std.ArrayList(LayoutGlyph) = if (glyph_pool.pop()) |g| g else .empty;
         errdefer glyphs.deinit(alloc);
         glyphs.clearRetainingCapacity();
+        // Exactly what the line needs; recycled lists stay when close enough.
+        const glyph_count = try self.countGlyphs(args.vl);
+        if (glyphs.capacity > 2 * glyph_count + 16) glyphs.clearAndFree(alloc);
+        try glyphs.ensureTotalCapacityPrecise(alloc, glyph_count);
         var decorations: std.ArrayList(DecorationSpan) = if (deco_pool.pop()) |d| d else .empty;
         errdefer decorations.deinit(alloc);
         decorations.clearRetainingCapacity();
@@ -3129,6 +3308,7 @@ pub const ShapeLine = struct {
         var y: f32 = 0;
         var max_ascent: f32 = 0;
         var max_descent: f32 = 0;
+        var line_height_opt: ?f32 = null;
         const correction: f32 = switch (args.alignment) {
             .left => if (self.rtl) @max(args.line_width - vl.w, 0) else 0,
             .right => if (self.rtl) 0 else @max(args.line_width - vl.w, 0),
@@ -3159,6 +3339,8 @@ pub const ShapeLine = struct {
             .y = &y,
             .max_ascent = &max_ascent,
             .max_descent = &max_descent,
+            .line_height_opt = &line_height_opt,
+            .styles = if (args.styles) |st| st.items() else &.{},
             .glyphs = &glyphs,
             .decorations = &decorations,
             .span_deco_data = args.span_deco_data,
@@ -3174,12 +3356,6 @@ pub const ShapeLine = struct {
         } else {
             for (args.new_order) |r| try emit.processRange(r);
         }
-        var line_height_opt: ?f32 = null;
-        for (glyphs.items) |*g| {
-            if (g.line_height_opt) |gh| {
-                line_height_opt = if (line_height_opt) |lh| @max(lh, gh) else gh;
-            }
-        }
         return .{
             .w = if (args.alignment != .justified) vl.w else if (self.rtl) args.start_x - x else x,
             .max_ascent = max_ascent,
@@ -3187,6 +3363,7 @@ pub const ShapeLine = struct {
             .line_height_opt = line_height_opt,
             .glyphs = glyphs,
             .decorations = decorations,
+            .styles = if (args.styles) |st| st.retain() else null,
             .allocator = alloc,
         };
     }
@@ -3203,6 +3380,7 @@ const EmitLineArgs = struct {
     alignment: Align,
     match_mono_width: ?f32,
     hinting: Hinting,
+    styles: ?*layout_mod.GlyphStyles,
     span_deco_data: []const DecoRange = &.{},
     span_deco_offsets: []const GlyphRange = &.{},
 };
@@ -3246,6 +3424,9 @@ const EmitCtx = struct {
     y: *f32,
     max_ascent: *f32,
     max_descent: *f32,
+    line_height_opt: *?f32,
+    /// Index for index with `line.styles`.
+    styles: []const layout_mod.GlyphStyle,
     glyphs: *std.ArrayList(LayoutGlyph),
     decorations: *std.ArrayList(DecorationSpan),
     span_deco_data: []const DecoRange,
@@ -3254,6 +3435,7 @@ const EmitCtx = struct {
 
     fn processRange(self: *EmitCtx, range: Range) ShapeError!void {
         // Verbatim glyph emission from shape.rs:2869-3011.
+        var last_style: ?*const layout_mod.GlyphStyle = null;
         for (self.vl.ranges.items[range.start..range.end]) |*r| {
             const is_ellipsis = r.span == ELLIPSIS_SPAN;
             const span_words = try self.line.getSpanWords(r.span);
@@ -3276,42 +3458,46 @@ const EmitCtx = struct {
                     if (hi < lo) continue;
                 }
                 for (word.glyphs[lo..hi]) |*glyph| {
-                    const size = if (glyph.metrics_opt) |m| m.font_size else self.font_size;
-                    const match_em = if (self.match_mono_width) |w| w / size else null;
-                    var glyph_size = size;
-                    if (match_em) |mem_w| {
-                        if (glyph.mono_width) |gw| {
-                            if (gw != mem_w) {
-                                const factor = gw / mem_w;
-                                glyph_size = @max(@round(factor), 1.0) / factor * size;
-                            }
+                    const style = &self.styles[glyph.style];
+                    if (style != last_style) {
+                        last_style = style;
+                        self.max_ascent.* = @max(self.max_ascent.*, style.ascender);
+                        self.max_descent.* = @max(self.max_descent.*, style.descender);
+                        if (style.line_height_opt) |lh| {
+                            self.line_height_opt.* = @max(self.line_height_opt.* orelse lh, lh);
                         }
                     }
+                    const glyph_size = style.font_size;
                     var x_adv = glyph_size * glyph.x_advance + if (word.blank) self.justification else 0;
-                    if (match_em) |mem_w| {
+                    if (self.match_mono_width) |match_w| {
+                        const mem_w = match_w / self.line.styles[glyph.style].fontSize(self.font_size);
                         if (mem_w > 0) x_adv = @round(x_adv / mem_w) * mem_w;
                     }
                     if (self.hinting == .enabled) x_adv = @round(x_adv);
                     if (self.line.rtl) self.x.* -= x_adv;
                     const y_adv = glyph_size * glyph.y_advance;
-                    var lg = glyph.layout(
-                        glyph_size,
-                        if (glyph.metrics_opt) |m| m.line_height else null,
-                        self.x.*,
-                        self.y.*,
-                        x_adv,
-                        r.level,
-                    );
+                    var lg: LayoutGlyph = .{
+                        .style = style,
+                        .start = glyph.start,
+                        .end = glyph.end,
+                        .x = self.x.*,
+                        .y = self.y.*,
+                        .w = x_adv,
+                        .x_offset = glyph.x_offset,
+                        .y_offset = glyph.y_offset,
+                        .glyph_id = glyph.glyph_id,
+                        .level = r.level,
+                    };
                     // Ellipsis glyphs point at the elision boundary
                     // (shape.rs:2950-2969).
                     if (is_ellipsis) {
                         if (self.vl.elided_byte_range) |eb| {
-                            const boundary = if (eb[0] == 0) eb[1] else eb[0];
+                            const boundary: u32 = @intCast(if (eb[0] == 0) eb[1] else eb[0]);
                             lg.start = boundary;
                             lg.end = boundary;
                         }
                     }
-                    try self.glyphs.append(self.alloc, lg);
+                    self.glyphs.appendAssumeCapacity(lg);
                     if (deco_cursor >= deco_spans.len or glyph.start < deco_spans[deco_cursor].start) {
                         deco_cursor = 0;
                     }
@@ -3336,14 +3522,12 @@ const EmitCtx = struct {
                         try self.decorations.append(self.alloc, .{
                             .glyph_range = .{ .start = gi, .end = gi + 1 },
                             .data = md.data,
-                            .color_opt = self.glyphs.items[gi].color_opt,
-                            .font_size = self.glyphs.items[gi].font_size,
+                            .color_opt = style.color_opt,
+                            .font_size = style.font_size,
                         });
                     }
                     if (!self.line.rtl) self.x.* += x_adv;
                     self.y.* += y_adv;
-                    self.max_ascent.* = @max(self.max_ascent.*, glyph_size * glyph.ascent);
-                    self.max_descent.* = @max(self.max_descent.*, glyph_size * glyph.descent);
                 }
             }
         }
@@ -3462,17 +3646,14 @@ test "ShapeWord fast path issues a single run" {
     defer buf.deinit(std.testing.allocator);
     var attrs = try testAttrsList(std.testing.allocator);
     defer attrs.deinit();
-    const word = try buildWord(std.testing.allocator, backend.adapter(), &buf, "hello", &attrs, 0, 5, LEVEL_LTR, false, .advanced);
-    defer {
-        var w = word;
-        w.deinitChildren(std.testing.allocator);
-    }
-    try std.testing.expect(!word.blank);
-    try std.testing.expectEqual(@as(usize, 5), word.glyphs.len);
+    var word: std.ArrayList(ShapeGlyph) = .empty;
+    defer word.deinit(std.testing.allocator);
+    try shapeWord(std.testing.allocator, backend.adapter(), &buf, &word, "hello", &attrs, 0, 5, LEVEL_LTR, .advanced);
+    try std.testing.expectEqual(@as(usize, 5), word.items.len);
     try std.testing.expectEqual(@as(usize, 1), backend.runs_shaped);
-    try std.testing.expectEqual(@as(usize, 0), word.glyphs[0].start);
-    try std.testing.expectEqual(@as(usize, 4), word.glyphs[4].start);
-    try std.testing.expectEqual(@as(usize, 5), word.glyphs[4].end);
+    try std.testing.expectEqual(@as(usize, 0), word.items[0].start);
+    try std.testing.expectEqual(@as(usize, 4), word.items[4].start);
+    try std.testing.expectEqual(@as(usize, 5), word.items[4].end);
 }
 
 test "ShapeWord slow path splits on incompatible attrs" {
@@ -3487,15 +3668,13 @@ test "ShapeWord slow path splits on incompatible attrs" {
     var attrs = try AttrsList.init(std.testing.allocator, &defaults);
     defer attrs.deinit();
     try attrs.add_span(2, 5, &bold);
-    const word = try buildWord(std.testing.allocator, backend.adapter(), &buf, "hello", &attrs, 0, 5, LEVEL_LTR, false, .advanced);
-    defer {
-        var w = word;
-        w.deinitChildren(std.testing.allocator);
-    }
-    try std.testing.expectEqual(@as(usize, 5), word.glyphs.len);
+    var word: std.ArrayList(ShapeGlyph) = .empty;
+    defer word.deinit(std.testing.allocator);
+    try shapeWord(std.testing.allocator, backend.adapter(), &buf, &word, "hello", &attrs, 0, 5, LEVEL_LTR, .advanced);
+    try std.testing.expectEqual(@as(usize, 5), word.items.len);
     try std.testing.expectEqual(@as(usize, 2), backend.runs_shaped);
-    try std.testing.expectEqual(Weight.normal, word.glyphs[0].font_weight);
-    try std.testing.expectEqual(Weight.bold, word.glyphs[2].font_weight);
+    try std.testing.expectEqual(Weight.normal, word.items[0].font_weight);
+    try std.testing.expectEqual(Weight.bold, word.items[2].font_weight);
 }
 
 test "Span split separates trailing blanks per char" {
@@ -3556,7 +3735,7 @@ test "Punct ligature probe keeps pair together" {
 }
 
 test "RTL reversals mirror shape.rs" {
-    var glyphs = [_]ShapeGlyph{ testGlyph(0, 1, 1), testGlyph(1, 2, 1) };
+    var glyphs = [_]LineGlyph{ testGlyph(0, 1, 1).pack(0), testGlyph(1, 2, 1).pack(0) };
     glyphs[1].glyph_id = 2;
     var words = [_]ShapeWord{
         .{ .blank = false, .glyphs = glyphs[0..1] },
@@ -4175,32 +4354,33 @@ test "ellipsis falls back to dots when U+2026 is missing" {
     defer defaults.deinit();
     var attrs = try AttrsList.init(std.testing.allocator, &defaults);
     defer attrs.deinit();
-    const glyphs = try shapeEllipsis(std.testing.allocator, backend.adapter(), &buf, &attrs.default_attrs, .basic, false);
-    defer std.testing.allocator.free(glyphs);
-    try std.testing.expectEqual(@as(usize, 3), glyphs.len);
+    var glyphs: std.ArrayList(ShapeGlyph) = .empty;
+    defer glyphs.deinit(std.testing.allocator);
+    try shapeEllipsis(std.testing.allocator, backend.adapter(), &buf, &glyphs, &attrs.default_attrs, .basic, false);
+    try std.testing.expectEqual(@as(usize, 3), glyphs.items.len);
 }
 
 test "fitGlyphs and remainingContentExceeds units" {
     const mk = struct {
-        fn g(w: f32) ShapeGlyph {
-            return testGlyph(0, 1, w);
+        fn g(w: f32) LineGlyph {
+            return testGlyph(0, 1, w).pack(0);
         }
     };
-    const gs = [_]ShapeGlyph{ mk.g(0.5), mk.g(0.5), mk.g(0.5) };
+    const gs = [_]LineGlyph{ mk.g(0.5), mk.g(0.5), mk.g(0.5) };
     var word_storage = [_]ShapeWord{.{ .blank = false, .glyphs = @constCast(&gs) }};
     const word = &word_storage[0];
-    const fit = ShapeLine.fitGlyphs(word, 10, .{}, 0, 0, true, 0, 10, true);
+    const fit = ShapeLine.fitGlyphs(word, .{ .font_size = 10 }, .{}, 0, 0, true, 0, 10, true);
     // Two 5px glyphs fit in 10px.
     try std.testing.expectEqual(@as(usize, 2), fit.end);
     try std.testing.expectEqual(@as(f32, 10), fit.w);
     var span_storage = [_]ShapeSpan{.{ .level = LEVEL_LTR, .words = &word_storage }};
     // Remaining content after word 0 in a 1-word span: nothing exceeds.
-    try std.testing.expect(!ShapeLine.remainingContentExceeds(&span_storage, 10, 0, 0, 1, 0, .forward, true, 0, 1, 0.1));
+    try std.testing.expect(!ShapeLine.remainingContentExceeds(&span_storage, .{ .font_size = 10 }, 0, 0, 1, 0, .forward, true, 0, 1, 0.1));
     // A second wide word makes the remainder exceed a tiny threshold.
-    const gs2 = [_]ShapeGlyph{mk.g(2.0)};
+    const gs2 = [_]LineGlyph{mk.g(2.0)};
     var words2 = [_]ShapeWord{ word_storage[0], .{ .blank = false, .glyphs = @constCast(&gs2) } };
     var spans2 = [_]ShapeSpan{.{ .level = LEVEL_LTR, .words = &words2 }};
-    try std.testing.expect(ShapeLine.remainingContentExceeds(&spans2, 10, 0, 0, 2, 0, .forward, true, 0, 1, 1.0));
+    try std.testing.expect(ShapeLine.remainingContentExceeds(&spans2, .{ .font_size = 10 }, 0, 0, 2, 0, .forward, true, 0, 1, 1.0));
 }
 
 test "align and justify affect line widths" {
@@ -4238,4 +4418,63 @@ test "mono match and hinting round advances" {
     for (hinted[0].glyphs.items) |gg| {
         try std.testing.expectEqual(@as(f32, 10.0), gg.w);
     }
+}
+
+test "line build and layout free everything when any allocation fails" {
+    const run = struct {
+        fn f(alloc: std.mem.Allocator, attrs: *const AttrsList) !void {
+            var backend = CharmapAdapter{ .advance_em = 1 };
+            var buf = ShapeBuffer.init();
+            defer buf.deinit(alloc);
+            var line = ShapeLine{};
+            defer line.deinit(alloc);
+            var out: std.ArrayList(LayoutLine) = .empty;
+            defer {
+                for (out.items) |*l| l.deinit();
+                out.deinit(alloc);
+            }
+            // Twice, so the reuse paths fail as well.
+            for ([_]f32{ 40, 70 }) |width| {
+                try line.build(alloc, backend.adapter(), &buf, "one two \u{05D0}\u{05D1} three four", attrs, .basic, 4, .auto);
+                try line.layoutToBuffer(alloc, &buf, 10, width, .word, .{ .none = {} }, null, &out, null, .disabled);
+            }
+        }
+    }.f;
+    var defaults = Attrs.init(std.testing.allocator);
+    defer defaults.deinit();
+    var big = Attrs.init(std.testing.allocator);
+    defer big.deinit();
+    _ = big.with_metrics(.{ .font_size = 20, .line_height = 30 });
+    var attrs = try AttrsList.init(std.testing.allocator, &defaults);
+    defer attrs.deinit();
+    try attrs.add_span(4, 8, &big);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, run, .{&attrs});
+}
+
+test "a span's own font size changes its glyphs' widths and nothing else's" {
+    var backend = CharmapAdapter{ .advance_em = 1 };
+    var buf = ShapeBuffer.init();
+    defer buf.deinit(std.testing.allocator);
+    var line = ShapeLine{};
+    defer line.deinit(std.testing.allocator);
+    var defaults = Attrs.init(std.testing.allocator);
+    defer defaults.deinit();
+    var big = Attrs.init(std.testing.allocator);
+    defer big.deinit();
+    _ = big.with_metrics(.{ .font_size = 20, .line_height = 30 });
+    var attrs = try AttrsList.init(std.testing.allocator, &defaults);
+    defer attrs.deinit();
+    try attrs.add_span(2, 4, &big);
+    try line.build(std.testing.allocator, backend.adapter(), &buf, "a bb c", &attrs, .basic, 4, .left_to_right);
+    const lines = try line.layout(std.testing.allocator, 10, 60, .word, .left, null, .disabled);
+    defer freeLayoutLines(std.testing.allocator, lines);
+    // "a bb" is 10 + 10 + 40, so "c" wraps.
+    try std.testing.expectEqual(@as(usize, 2), lines.len);
+    try std.testing.expectEqual(@as(?f32, 30), lines[0].line_height_opt);
+    try std.testing.expectEqual(@as(?f32, null), lines[1].line_height_opt);
+    for (lines[0].glyphs.items, [_]f32{ 10, 10, 20, 20 }) |g, w| {
+        try std.testing.expectEqual(w, g.w);
+        try std.testing.expectEqual(w, g.style.font_size);
+    }
+    try std.testing.expectEqual(@as(f32, 10), lines[1].glyphs.items[0].w);
 }

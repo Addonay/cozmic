@@ -99,6 +99,6 @@ test "richtext: font features apply within a word" {
     try std.testing.expect(run.glyphs.len >= 2);
     try std.testing.expectEqual(subscript_id, run.glyphs[1].glyph_id);
     // Also verify LayoutGlyph.ascender / descender in pixels (`b07cb90`).
-    try std.testing.expect(run.glyphs[0].ascender > 0);
-    try std.testing.expect(run.glyphs[0].descender > 0);
+    try std.testing.expect(run.glyphs[0].style.ascender > 0);
+    try std.testing.expect(run.glyphs[0].style.descender > 0);
 }

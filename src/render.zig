@@ -351,12 +351,9 @@ fn col(value: u32) Color {
 
 fn testGlyph(x: f32, w: f32) layout.LayoutGlyph {
     return .{
+        .style = &.{ .font_size = 16 },
         .start = 0,
         .end = 1,
-        .font_size = 16,
-        .font_weight = layout.WEIGHT_NORMAL,
-        .line_height_opt = null,
-        .font_id = 0,
         .glyph_id = 0,
         .x = x,
         .y = 0,
@@ -364,9 +361,6 @@ fn testGlyph(x: f32, w: f32) layout.LayoutGlyph {
         .level = layout.LEVEL_LTR,
         .x_offset = 0,
         .y_offset = 0,
-        .color_opt = null,
-        .metadata = 0,
-        .cache_key_flags = .{},
     };
 }
 

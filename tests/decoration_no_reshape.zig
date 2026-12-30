@@ -19,7 +19,7 @@ fn collectGlyphs(alloc: std.mem.Allocator, buffer: *const cozmic.Buffer) ![]Glyp
     while (it.next()) |run| {
         for (run.glyphs) |g| {
             try out.append(alloc, .{
-                .font_id = g.font_id,
+                .font_id = g.style.font_id,
                 .glyph_id = g.glyph_id,
                 .w = g.w,
             });

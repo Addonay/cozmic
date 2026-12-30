@@ -152,7 +152,7 @@ test "decoration_rtl: right-aligned metadata spans match their glyphs" {
     var it = buffer.layoutRuns();
     while (it.next()) |run| {
         for (run.decorations) |span| {
-            try std.testing.expectEqual(@as(usize, 1), run.glyphs[span.glyph_range.start].metadata);
+            try std.testing.expectEqual(@as(usize, 1), run.glyphs[span.glyph_range.start].style.metadata);
         }
     }
 }

@@ -55,7 +55,7 @@ test "fast_path_default_gap: honors default-attrs tail after styled prefix" {
     while (it.next()) |run| {
         for (run.glyphs) |g| {
             glyph_count += 1;
-            const face = fs.db.face(g.font_id) orelse return error.TestUnexpectedResult;
+            const face = fs.db.face(g.style.font_id) orelse return error.TestUnexpectedResult;
             const family = face.families[0];
             if (g.start < 2) {
                 try std.testing.expect(std.mem.indexOf(u8, family, "Fira") != null);

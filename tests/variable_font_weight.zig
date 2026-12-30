@@ -55,7 +55,7 @@ test "variable font: all weights match Inter Variable" {
             for (run.glyphs) |g| {
                 if (g.glyph_id == 0) continue;
                 glyphs += 1;
-                const gface = fs.db.face(g.font_id) orelse return error.TestUnexpectedResult;
+                const gface = fs.db.face(g.style.font_id) orelse return error.TestUnexpectedResult;
                 try std.testing.expect(gface.id == id);
             }
         }
